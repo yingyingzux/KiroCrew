@@ -63,17 +63,22 @@ def windows(*, titles: bool = True) -> "tuple[macos_ffi.WindowInfo, ...]":
     from kiro_crew.computer_use import macos_skylight  # it imports ``apps_macos``, which reads us
 
     try:
-        shown = {info.window_id for info in macos_ffi.window_list(titles=False)}
-        rest = [
-            info
-            for info in macos_ffi.all_windows(titles=titles)
-            if info.window_id not in shown and _is_app_window(info)
-        ]
+        rest = app_windows_off_screen(titles=titles)
         elsewhere = macos_skylight.on_other_spaces(info.window_id for info in rest)
         return tuple(info for info in rest if info.window_id in elsewhere)
     except Exception:
         logger.debug("windows of other Spaces could not be read", exc_info=True)
         return ()
+
+
+def app_windows_off_screen(*, titles: bool = True) -> "list[macos_ffi.WindowInfo]":
+    """The app windows the screen does not show: elsewhere, hidden, minimized, or a helper."""
+    shown = {info.window_id for info in macos_ffi.window_list(titles=False)}
+    return [
+        info
+        for info in macos_ffi.all_windows(titles=titles)
+        if info.window_id not in shown and _is_app_window(info)
+    ]
 
 
 def _is_app_window(info: "macos_ffi.WindowInfo") -> bool:
@@ -154,7 +159,7 @@ def handed_out(pid: int, window_ids: "Iterable[int]") -> "tuple[tuple[int, str],
         with (
             macos_ffi.ax_read_scope() as scope,
             macos_ffi.ax_application(pid) as app_elem,
-            closing(_windows_of(app_elem)) as handed,
+            closing(handed_windows(app_elem)) as handed,
         ):
             for window in handed:
                 window_id = macos_ffi.ax_window_id(window)
@@ -176,8 +181,9 @@ def handed_out(pid: int, window_ids: "Iterable[int]") -> "tuple[tuple[int, str],
     return tuple(refused.items())
 
 
-def _windows_of(app_elem: Any) -> "Generator[Any, None, None]":
-    """The app's focused window, its main one and those it lists, each live for its turn."""
+def handed_windows(app_elem: Any) -> "Generator[Any, None, None]":
+    """The app's focused window, its main one and those it lists, each live for its
+    turn. The caller closes it (``contextlib.closing``)."""
     for name in (AX_FOCUSED_WINDOW, AX_MAIN_WINDOW):
         with _window_of(app_elem, name) as window:
             if window is not None:
@@ -366,7 +372,9 @@ def placed(snap: Snapshot, before: "bool | None") -> Snapshot:
     then can have drawn more since, such as a password field, than the tree has.
     """
     shown = is_shown(snap.app.window_id, snap.app.pid)
-    app = snap.app if shown is None else replace(snap.app, other_space=not shown)
+    app = snap.app
+    if shown is not None and not app.off_screen:
+        app = replace(app, other_space=not shown)
     return replace(snap, app=app, page_unseen=_unseen(snap, before) or _unseen(snap, shown))
 
 
@@ -394,9 +402,11 @@ __all__ = [
     "ELIDED",
     "MAX_AX_WINDOWS",
     "MIN_EDGE_PT",
+    "app_windows_off_screen",
     "by_attribute",
     "find",
     "handed_out",
+    "handed_windows",
     "has_keys",
     "is_elsewhere",
     "is_shown",

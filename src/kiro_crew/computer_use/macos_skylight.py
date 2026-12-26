@@ -413,6 +413,18 @@ def on_other_spaces(window_ids: "Iterable[int]") -> "frozenset[int]":
     A window on no Space (an app's hidden helper, one of a background launch, a minimized
     one on some versions) is not among them. Empty when macOS lacks one of the three reads.
     """
+    return _by_space(window_ids, current=False)
+
+
+def on_current_space(window_ids: "Iterable[int]") -> "frozenset[int]":
+    """Those of *window_ids* that belong to the Space on the screen, shown there or not.
+
+    A hidden app's windows and a minimized one do, and an app's helpers on no Space do not.
+    """
+    return _by_space(window_ids, current=True)
+
+
+def _by_space(window_ids: "Iterable[int]", *, current: bool) -> "frozenset[int]":
     spi = _get_spi()
     if None in (spi.connection, spi.active_space, spi.spaces_for_windows):
         return frozenset()
@@ -423,7 +435,7 @@ def on_other_spaces(window_ids: "Iterable[int]") -> "frozenset[int]":
     found = set()
     for window_id in window_ids:
         spaces = _spaces_of(spi, connection, int(window_id))
-        if spaces and active not in spaces:
+        if spaces and (active in spaces) is current:
             found.add(int(window_id))
     return frozenset(found)
 
@@ -1017,6 +1029,7 @@ __all__ = [
     "click_recipe",
     "key_window",
     "key_window_records",
+    "on_current_space",
     "on_other_spaces",
     "sky_click",
 ]

@@ -553,6 +553,7 @@ class TestEveryTextThatLeaves:
         "Snapshot.heading": "made from the app and the titles, tested as those",
         "Snapshot.elements": "its records' fields",
         "Snapshot.walked": "its records' fields, for comparing",
+        "Snapshot.shown_note": "words of ours",
         "ElementRec.traits": "words of ours",
         "ElementRec.identity": "keys",
     }

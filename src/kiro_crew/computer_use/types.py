@@ -204,6 +204,14 @@ ERR_LAUNCH_AMBIGUOUS = (
 ERR_LAUNCH_ALREADY_RUNNING = (
     "'{app}' already has a window on screen ('{title}'), so it was NOT launched again."
 )
+#: ``AppRef.off_screen``: the app is hidden, its window is minimized, or it has none.
+OFF_HIDDEN = "hidden"
+OFF_MINIMIZED = "minimized"
+OFF_NO_WINDOW = "no_window"
+#: Refuses a launch of an app whose window is there and off the screen.
+ERR_LAUNCH_RUNNING_OFF_SCREEN = (
+    "'{app}' already has a window ('{title}'), which is {state}, so it was NOT launched again."
+)
 #: The two for a window on another macOS desktop, which can be read and driven there.
 LAUNCH_RESULT_OTHER_SPACE = (
     "launched {app}; its window '{title}' opened after {secs:.1f}s on another desktop, not on "
@@ -1064,6 +1072,8 @@ class AppRef:
     program_bundle_id: str = ""
     #: Its window is on another macOS Space: a desktop the person does not have on screen.
     other_space: bool = False
+    #: Why its window is on no desktop at all: an ``OFF_*`` value, or ``""``. macOS only.
+    off_screen: str = ""
 
     @property
     def key(self) -> str:
@@ -1274,6 +1284,8 @@ class Snapshot:
     #: refusals, which keep precedence, and only when ``walk_budget`` says an image
     #: was wanted.
     image_omitted: str = ""
+    #: Said when the window of a hidden app was shown for the picture: what became of it.
+    shown_note: str = ""
     #: The target window's screen rect ``(x, y, width, height)``, top-left origin —
     #: the origin every :attr:`ElementRec.frame` is expressed relative to. ``None``
     #: when the window list carried no usable bounds, in which case element frames
