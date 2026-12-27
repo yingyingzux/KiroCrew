@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from kiro_crew import resource_status
+from kiro_crew import platform_compat, resource_status
 from kiro_crew.notifications import resource_pressure
 from kiro_crew.notifications.bus import SYSTEM_CHANNELS, NotificationBus
 from kiro_crew.notifications.resource_pressure import (
@@ -485,6 +485,10 @@ class TestTheMacosLevelDecidesTheNotes:
     """Available memory reads low on a small Mac that is not short of memory, so the
     kernel's own level decides the notes there, and the figure keeps every gate."""
 
+    @pytest.fixture(autouse=True)
+    def _swap_can_grow(self, monkeypatch) -> None:
+        monkeypatch.setattr(platform_compat, "macos_swap_headroom_bytes", lambda: None)
+
     @staticmethod
     def _mac(gb: float, level: int | None) -> ResourceStatus:
         posture = resource_status._classify(gb, 4.0, 2.0)
@@ -516,11 +520,10 @@ class TestTheMacosLevelDecidesTheNotes:
         assert [n["posture"] for n in notes] == [POSTURE_TIGHT, POSTURE_AMPLE]
         assert not any("GB" in n["body"] for n in notes)
 
-    def test_a_critical_pill_rings_at_once_with_no_figure(
+    def test_no_swap_room_rings_critical_at_once_with_no_figure(
         self, notifier, notes, monkeypatch
     ) -> None:
-        pill = {"level": "critical", "available_gb": None}
-        monkeypatch.setattr("kiro_crew.resource_status_advice.memory_pill", lambda _s: pill)
+        monkeypatch.setattr(platform_compat, "macos_swap_headroom_bytes", lambda: 0)
         notifier.observe(self._mac(12.0, MEMORY_PRESSURE_CRITICAL), 0.0)
         assert [n["title"] for n in notes] == ["Host memory critically low"]
         assert notes[0]["priority"] == "critical" and "GB" not in notes[0]["body"]

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from kiro_crew import platform_compat
 from kiro_crew.platform_compat import (
+    MACOS_SWAP_GROWTH_MARGIN_BYTES,
     MEMORY_PRESSURE_CRITICAL,
     MEMORY_PRESSURE_NORMAL,
     MEMORY_PRESSURE_WARN,
@@ -29,14 +31,29 @@ def _status(posture: str, level: int | None) -> ResourceStatus:
 
 @pytest.mark.parametrize("posture", sorted(_AVAILABLE_GB))
 @pytest.mark.parametrize("level", [MEMORY_PRESSURE_NORMAL, MEMORY_PRESSURE_WARN])
-def test_a_mac_below_critical_pressure_draws_no_pill(posture: str, level: int) -> None:
+def test_a_mac_below_critical_pressure_draws_no_pill(
+    monkeypatch: pytest.MonkeyPatch, posture: str, level: int
+) -> None:
+    monkeypatch.setattr(platform_compat, "macos_swap_headroom_bytes", lambda: 0)
     assert memory_pill(_status(posture, level)) is None
 
 
 @pytest.mark.parametrize("posture", sorted(_AVAILABLE_GB))
-def test_a_mac_at_critical_pressure_draws_tight_with_no_figure(posture: str) -> None:
+@pytest.mark.parametrize(
+    ("swap_headroom", "level"),
+    [
+        (None, "tight"),
+        (MACOS_SWAP_GROWTH_MARGIN_BYTES, "tight"),
+        (MACOS_SWAP_GROWTH_MARGIN_BYTES - 1, "critical"),
+        (0, "critical"),
+    ],
+)
+def test_a_mac_at_critical_pressure_draws_red_only_once_swap_cannot_grow(
+    monkeypatch: pytest.MonkeyPatch, posture: str, swap_headroom: int | None, level: str
+) -> None:
+    monkeypatch.setattr(platform_compat, "macos_swap_headroom_bytes", lambda: swap_headroom)
     pill = memory_pill(_status(posture, MEMORY_PRESSURE_CRITICAL))
-    assert pill == {"level": "tight", "available_gb": None}
+    assert pill == {"level": level, "available_gb": None}
 
 
 @pytest.mark.parametrize(
