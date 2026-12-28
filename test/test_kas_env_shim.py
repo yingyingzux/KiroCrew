@@ -539,6 +539,7 @@ def test_the_launcher_joins_a_job_that_ends_its_children_with_it(monkeypatch):
         ("set", 0x1234, kas_env_shim._JOB_EXTENDED_LIMITS),
         ("assign", 0x1234, -1),
         _OPEN_ENGINE,
+        ("open", kas_env_shim._SYNCHRONIZE, ENGINE),
     ], "this process itself joins, before any child starts, and the handle stays open"
 
 
@@ -669,6 +670,31 @@ def test_a_parent_gone_before_the_launch_ends_the_launcher_first(monkeypatch, er
     assert ended == exits
 
 
+def test_an_engine_that_refuses_the_query_right_is_still_waited_on(monkeypatch):
+    """SYNCHRONIZE alone still lets the launcher end with its engine, unchecked."""
+    kernel = _Kernel32(parent=0x99)
+
+    def _open(access, inherit, pid):
+        kernel.calls.append(("open", access, pid))
+        return 0 if access & 0x1000 else 0x99
+
+    kernel.OpenProcess = _open
+    exits: list[int] = []
+    monkeypatch.setattr(kas_env_shim, "_exit_process", exits.append)
+    monkeypatch.setattr(kas_env_shim, "_last_error", lambda: 5)  # ERROR_ACCESS_DENIED
+    monkeypatch.setattr(kas_env_shim, "_engine_pid", lambda: ENGINE)
+    monkeypatch.setattr(kas_env_shim.os, "getppid", lambda: OWN_PARENT)
+    watcher = kas_env_shim._windows_exit_with_parent(kernel)
+    assert watcher is not None
+    watcher.join(timeout=10)
+    assert kernel.calls == [
+        _OPEN_ENGINE,
+        ("open", kas_env_shim._SYNCHRONIZE, ENGINE),
+        ("wait", 0x99, kas_env_shim._INFINITE),
+    ]
+    assert exits == [kas_env_shim._EXIT_PARENT_GONE]
+
+
 def test_a_launcher_whose_engine_is_gone_never_starts_the_server(monkeypatch, tmp_path):
     class _Ended(BaseException):
         pass
@@ -740,15 +766,29 @@ print("ready", os.getpid(), flush=True)
 sys.stdin.read()
 """
 #: The engine: starts the launcher on its own stdio, through the interpreter it is
-#: given, and waits for it.
+#: given, and waits for it. With a third argument it first denies every process the
+#: right to read its creation time, keeping ``SYNCHRONIZE`` for all.
 _ENGINE = """
-import subprocess, sys
+import ctypes, subprocess, sys
+if len(sys.argv) > 3:
+    kernel32 = ctypes.WinDLL("kernel32")
+    advapi32 = ctypes.WinDLL("advapi32")
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p
+    ]
+    advapi32.SetKernelObjectSecurity.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+    sd = ctypes.c_void_p()
+    # Deny PROCESS_QUERY_INFORMATION and its LIMITED form; allow everything else.
+    dacl = "D:(D;;0x1400;;;WD)(A;;0x1FFFFF;;;WD)"
+    assert advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(dacl, 1, ctypes.byref(sd), None)
+    assert advapi32.SetKernelObjectSecurity(kernel32.GetCurrentProcess(), 4, sd)
 subprocess.run([sys.argv[2], "-c", sys.argv[1]], stdin=0, stdout=1, stderr=2)
 """
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows job objects")
-@pytest.mark.parametrize("killed", ["launcher", "engine"])
+@pytest.mark.parametrize("killed", ["launcher", "engine", "engine-refusing-query"])
 def test_a_windows_server_ends_when_its_launcher_or_engine_is_killed(tmp_path, killed):
     """The server holds the launcher's stdin and stdout, as a real one does.
 
@@ -766,6 +806,7 @@ def test_a_windows_server_ends_when_its_launcher_or_engine_is_killed(tmp_path, k
             _ENGINE,
             _LAUNCHER,
             str(tmp_path / "venv" / "Scripts" / "python.exe"),
+            *(["refuse-query"] if killed == "engine-refusing-query" else []),
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -789,7 +830,11 @@ def test_a_windows_server_ends_when_its_launcher_or_engine_is_killed(tmp_path, k
     try:
         ready = lines.get(timeout=default_timeout())
         assert ready is not None and ready.startswith("ready"), ready
-        if killed == "engine":
+        if killed == "engine-refusing-query":
+            kernel32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            assert not kernel32.OpenProcess(0x1000, False, engine.pid), "the engine still grants it"
+        if killed != "launcher":
             engine.kill()
         else:
             launcher_pid = ready.split()[1]
