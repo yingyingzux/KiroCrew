@@ -8,6 +8,7 @@ cannot be read whole. The models of a gateway are ``test_mate_pending_reports_re
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -27,6 +28,7 @@ from kiro_crew.dashboard import mate_pending_writer
 from kiro_crew.dashboard import mate_thread_wakes as wakes
 from kiro_crew.dashboard.handlers import agents as agents_mod
 from kiro_crew.dashboard.handlers import members_thread
+from kiro_crew.dashboard.session_control_parts.caller_access import UNVERIFIED_CREATOR
 
 _KEPT = {"key": "chat-w9", "title": "worker 9", "reply": "deploy finished", "cut": False}
 
@@ -102,11 +104,12 @@ async def test_a_batch_out_for_delivery_when_its_thread_is_handed_over_is_not_pu
     assert THREAD not in _kept()
 
 
-async def _adopt(gateway, monkeypatch) -> bool:
+async def _adopt(gateway, monkeypatch, close_slot=None) -> bool:
     """The adopt's hand-over of THREAD (``retire_stale_member_slot``), as a create runs it."""
     monkeypatch.setattr("kiro_crew.member_memory_adopt.ownerless_defect", lambda cfg, s: None)
     monkeypatch.setattr("kiro_crew.dashboard.chat_handlers._end_trust_scopes", AsyncMock())
-    monkeypatch.setattr("kiro_crew.dashboard.chat_handlers.close_slot", AsyncMock())
+    closed = AsyncMock(side_effect=lambda state, slot, key: state._slots.pop(key))
+    monkeypatch.setattr("kiro_crew.dashboard.chat_handlers.close_slot", close_slot or closed)
     monkeypatch.setattr(members_mod, "member_slot_key", lambda member, store: THREAD)
     gateway.sessions = SimpleNamespace(set_approval_policy=lambda key, policy: None)
     cfg = SimpleNamespace(memory_stores={"kept-1": SimpleNamespace(owner_member_id="alpha")})
@@ -145,6 +148,98 @@ async def test_a_scheduled_run_reports_to_the_adopting_bot_after_the_handover(
     await _settle()
 
     assert list(wakes._pending(gateway)[THREAD]) == ["cron:job1"]
+
+
+@pytest.mark.asyncio
+async def test_an_adopt_refused_because_the_old_thread_stays_open_keeps_its_reports(
+    woken, monkeypatch  # noqa: F811
+):
+    gateway = await _held_for_a_busy_bot()
+
+    assert not await _adopt(gateway, monkeypatch, AsyncMock(side_effect=RuntimeError("busy")))
+    _report(gateway, worker="chat-w1", reply="still working")
+    await _settle()
+
+    assert list(wakes._pending(gateway)[THREAD]) == ["chat-w1"]
+    assert list(_kept()[THREAD]) == ["chat-w1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("built", [True, False], ids=["published", "being-built"])
+async def test_an_adopt_refused_because_the_old_thread_opened_again_keeps_its_reports(
+    woken, monkeypatch, built  # noqa: F811
+):
+    gateway = await _held_for_a_busy_bot()
+
+    async def close_slot(state, slot, key):
+        await asyncio.sleep(0)
+        if built:
+            state._slots[key] = SimpleNamespace(**vars(slot))
+        else:
+            state._slots_under_construction = {key}
+
+    assert not await _adopt(gateway, monkeypatch, close_slot)
+    await _settle()
+
+    assert list(wakes._pending(gateway)[THREAD]) == ["chat-w1"]
+    assert list(_kept()[THREAD]) == ["chat-w1"]
+
+
+@pytest.mark.asyncio
+async def test_an_adopt_is_refused_when_the_old_thread_opens_again_during_the_hand_over(
+    woken, monkeypatch  # noqa: F811
+):
+    # A resume during the record write could start workers the fence has not seen.
+    gateway = _State(running=True)
+    written = mate_pending_writer.written
+
+    async def reopened_while_written(state, generation):
+        state._slots[THREAD] = state.thread
+        return await written(state, generation)
+
+    monkeypatch.setattr(mate_pending_writer, "written", reopened_while_written)
+
+    assert not await _adopt(gateway, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_a_worker_the_old_thread_starts_before_its_close_ends_is_fenced(
+    woken, monkeypatch  # noqa: F811
+):
+    # The deleted Bot's thread is still open when the adopt starts, so it can start a
+    # worker until the close has taken it off the slot table.
+    gateway = _State(running=True)
+
+    async def close_slot(state, slot, key):
+        await asyncio.sleep(0)
+        state._slots["chat-w5"] = SimpleNamespace(key="chat-w5", _created_by=THREAD)
+        state._slots.pop(key)
+
+    assert await _adopt(gateway, monkeypatch, close_slot)
+    _report(gateway, worker="chat-w5", reply="old work")
+    await _settle()
+
+    assert not wakes._pending(gateway).get(THREAD)
+
+
+@pytest.mark.asyncio
+async def test_a_restored_worker_whose_creator_is_confirmed_after_the_adopt_is_fenced(
+    woken, monkeypatch  # noqa: F811
+):
+    # A restart restored the deleted Bot's worker before the session tree confirmed its
+    # creator; the confirmation lands after the adopt.
+    gateway = _State(running=True)
+    worker = SimpleNamespace(
+        key="chat-w6", _created_by=UNVERIFIED_CREATOR, _unconfirmed_creator=THREAD
+    )
+    gateway._slots[worker.key] = worker
+
+    assert await _adopt(gateway, monkeypatch)
+    worker._created_by, worker._unconfirmed_creator = THREAD, ""
+    _report(gateway, worker="chat-w6", reply="old work")
+    await _settle()
+
+    assert not wakes._pending(gateway).get(THREAD)
 
 
 @pytest.mark.asyncio

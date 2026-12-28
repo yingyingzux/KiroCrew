@@ -130,9 +130,10 @@ async def retire_stale_member_slot(state: DashboardState | None, cfg, store: str
     for the new Bot.
 
     Only an ownerless kept store's slot is touched; for any other store the adopt
-    refuses on its own. Returns ``False`` when the grants could not be cleared or
-    the slot could not be closed, so the create is refused rather than handing
-    the new Bot those grants.
+    refuses on its own. Returns ``False`` when the grants could not be cleared, the
+    slot could not be closed or its reports could not be dropped
+    (``hand_over_thread``), so the create is refused rather than handing the new
+    Bot those grants or that work.
     """
     from kiro_crew.member_memory_adopt import ownerless_defect
 
@@ -164,8 +165,30 @@ async def retire_stale_member_slot(state: DashboardState | None, cfg, store: str
             exc_info=True,
         )
         return False
+    slot = state.get_slot(key)
+    if slot is not None and slot.mode == members_mod.DM_SLOT_MODE:
+        try:
+            await close_slot(state, slot, key)
+        except Exception:
+            logger.warning(
+                "could not close the live thread %r on kept store %r; the adopt is refused",
+                slot.agent,
+                store,
+                exc_info=True,
+            )
+            return False
+        if _thread_open(state, key):
+            # A resume opened the thread again while it closed; that thread keeps its work.
+            logger.warning(
+                "the live thread on kept store %r opened again while it closed; "
+                "the adopt is refused",
+                store,
+            )
+            return False
     # The deleted Bot's held reports, and later ones from its workers a CLI delete left
-    # running, would otherwise wake the new Bot with its work.
+    # running, would otherwise wake the new Bot with its work. Handed over once its
+    # thread is closed, so no worker it starts escapes the fence, and a thread that
+    # stays open keeps its reports.
     from kiro_crew.dashboard.mate_thread_wakes import hand_over_thread
 
     if not await hand_over_thread(state, key):
@@ -174,20 +197,19 @@ async def retire_stale_member_slot(state: DashboardState | None, cfg, store: str
             store,
         )
         return False
-    slot = state.get_slot(key)
-    if slot is None or slot.mode != members_mod.DM_SLOT_MODE:
-        return True
-    try:
-        await close_slot(state, slot, key)
-    except Exception:
+    if _thread_open(state, key):
+        # Opened again during the record write: its later workers are not fenced.
         logger.warning(
-            "could not close the live thread %r on kept store %r; the adopt is refused",
-            slot.agent,
+            "the thread on kept store %r opened again during the hand-over; the adopt is refused",
             store,
-            exc_info=True,
         )
         return False
     return True
+
+
+def _thread_open(state: DashboardState, key: str) -> bool:
+    """Whether a slot is live, or being built, under thread *key*."""
+    return key in state._slots or key in getattr(state, "_slots_under_construction", ())
 
 
 async def _guard_and_pin_private_store(
