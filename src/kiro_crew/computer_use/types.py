@@ -385,8 +385,12 @@ AX_VISIBLE_CHILDREN = "AXVisibleChildren"
 AX_VISIBLE_ROWS = "AXVisibleRows"
 #: ``ElementRec.unread``: list rows further up were not read.
 UNREAD_ABOVE = "above"
-#: The row right beside it was not read, so what it holds is not known and not shown.
+#: Something right beside its row was not read, so what it holds is not known and not shown.
 UNREAD_BESIDE = "beside"
+#: A part of a table column, which holds its table's rows again. All of those were read.
+COLUMN_COPY = "copy"
+#: The same, in a table with a row that was not read.
+COLUMN_COPY_CUT = "copy of a part"
 #: Child attributes read for every node, in the order they are merged. Duplicates
 #: across collections are dropped (a row is commonly in BOTH ``AXRows`` and
 #: ``AXVisibleChildren``), so the extra reads add coverage, never duplicate nodes.
@@ -1233,7 +1237,9 @@ class ElementRec:
     #: its own. Set from the first list on whose rows out of view were left for later:
     #: from there on an index can name another element once that list was scrolled.
     place: tuple[int, ...] = ()
-    #: macOS: :data:`UNREAD_ABOVE` or :data:`UNREAD_BESIDE` for a part of a list row.
+    #: macOS, for a part of a list: what was not read near it (:data:`UNREAD_ABOVE`,
+    #: :data:`UNREAD_BESIDE`), or that it stands in a column (:data:`COLUMN_COPY`,
+    #: :data:`COLUMN_COPY_CUT`).
     unread: str = ""
 
     @property

@@ -51,6 +51,7 @@ from kiro_crew.computer_use import (
     served_call,
     set_value_macos,
     snapshot_macos,
+    walk_stop,
 )
 from kiro_crew.computer_use.types import (
     AX_FOCUSED_UI_ELEMENT,
@@ -147,6 +148,8 @@ class Reading(NamedTuple):
     length: int
     #: How often the typed text stands in it.
     shown: int
+    #: The mark of a window with its rows out of view and its columns, when all were read.
+    whole: bytes = b""
 
 
 #: What a read answers for an element or a window that is gone or refuses, unlike ``None``
@@ -369,7 +372,9 @@ def _moved_on(app: AppRef, held: "list[object]", typed: str) -> bool:
 
 def _same(a: "Reading | None", b: "Reading | None") -> bool:
     """Do two readings hold the same text, whatever was looked for in them?"""
-    return a is not None and b is not None and a.mark == b.mark
+    if a is None or b is None:
+        return False
+    return a.whole == b.whole if a.whole and b.whole else a.mark == b.mark
 
 
 def is_native(element: object) -> bool:
@@ -499,9 +504,14 @@ def _read_window(app: AppRef, budget: "SnapshotRequest | None", typed: str) -> "
             macos_ffi.release_all([window])
         if scope.timed_out or stats.time_truncated:
             return None
-        # How many rows out of view there was time for is no change of the window.
+        # How many rows out of view there was time for is no change of the window, so those
+        # and the columns count only between two readings that have them all.
         settled = [r for r in records if r.index < stats.settled]
-        return _measure((part for r in settled for part in (r.title, r.value)), typed)
+        reading = _measure((part for r in settled for part in (r.title, r.value)), typed)
+        if stats.stop in (walk_stop.ROWS, walk_stop.COLUMNS):
+            return reading
+        whole = _measure((part for r in records for part in (r.title, r.value)), "")
+        return reading._replace(whole=whole.mark)
 
 
 #: What an app answers for a subrole that is not there.

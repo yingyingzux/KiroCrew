@@ -1046,8 +1046,9 @@ def _walk(
     later: list[list[lists.Entry]] = []
     columns: list[list[lists.Entry]] = []
     late = in_columns = False
-    #: The rows of each list walked, and the places of what was not listed.
+    #: The rows of each list walked, and the places of the columns and of what was not listed.
     rows_of: dict[tuple[int, ...], lists.Rows] = {}
+    columns_at: set[tuple[int, ...]] = set()
     left: list[tuple[int, ...]] = []
     split = False
     from_the_top = policy.may_need_the_row_above()
@@ -1211,6 +1212,8 @@ def _walk(
                     saw_secure = True
                 if role == AX_WEB_AREA:
                     saw_web_area = True
+                if role == lists.AX_COLUMN_ROLE:
+                    columns_at.add(entry.place)
 
                 if depth > req.max_depth:
                     # Same reasoning as the node-budget branch below, and the same
@@ -1263,6 +1266,7 @@ def _walk(
                 rows = split_children.rows
                 if rows is not None:
                     rows_of[entry.place] = rows
+                    columns_at.update((*entry.place, at) for at in rows.columns)
                 if _is_elidable(role, title, value, actions, children):
                     # Elided: children inherit the parent's depth so the visible
                     # tree does not gain a level of indentation for a node nobody
@@ -1361,10 +1365,10 @@ def _walk(
         macos_ffi.release_all(_drain(stack))
         macos_ffi.ax_stop_reads_when(None)
     if keep_index is None and rows_of:
-        unread = lists.Unread(rows_of, left)
-        marks = [unread.beside(place) for place in places]
+        said = [not rec.secure and bool((rec.title + rec.value).strip()) for rec in records]
+        marks, unread_rows = lists.unread(rows_of, columns_at, left, places, said)
         records = [replace(rec, unread=mark) for rec, mark in zip(records, marks)]
-        pending = unread.count if rows_cut else pending
+        pending = unread_rows if rows_cut else pending
     if late:
         order = sorted(range(len(records)), key=places.__getitem__)
         records = [records[at] for at in order]

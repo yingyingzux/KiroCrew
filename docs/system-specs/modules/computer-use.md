@@ -898,18 +898,34 @@ A macOS list is read from the top, in order, while an installed credential polic
 say that each of its rules needs only one text (`rules_read_one_text`,
 [platform-context](platform-context.md)), since such a rule can need the row above one in
 view (`policy.may_need_the_row_above`).
-A row beside another can say what that one holds: a header whose token stands in the row
-below, the ID an access key goes with. So the rows in view are read with the row on each
-side of them, in order, and a walk stopped by its time, its node budget or the child cap
-has read the row above any row it lists, as when it reads from the top. Of those two extra
-rows nobody knows what stands on their other side. A row right below an unread one, and a
-row out of view right above one, is searched for credentials with the others and then
-shown as `[not shown: the row beside it was not read]`. The walk marks each part of a row
-by the row's position in its list (`ElementRec.unread`, `walk_lists_macos.Unread`), so a
-row container that is left out of the tree does not matter. A key can start further up. So
-in every row below unread ones a whole text of nothing but base64 lines is withheld when
+**A list row is shown only when the text on each side of it was read.** A row beside
+another can say what that one holds: a header whose token stands in the row below, the ID
+an access key goes with. So the rows in view are read with the row on each side of them, in
+order. `walk_lists_macos.unread` knows every gap in a list, whatever made it (no time for
+the rows out of view, the walk's time, the node budget, the child cap), and marks the row
+with the next text on each side of it as `beside` (`ElementRec.unread`), in view or not. A
+row that was read in part has a gap inside it. A record is told by its place in the window's
+order, so a row container that is left out of the tree does not matter, a row with no text
+does not count as a neighbour, and of a list inside a row only the rows at the gap are
+marked. A list that is scrolled in the middle so loses the two rows around its view, and
+one that is read whole loses none. `credential_fields.clean_rows` searches a marked row
+with the others and then shows it as `[not shown: the row beside it was not read]`.
+
+Two kinds of credential reach further than the next row, and only what can be one is
+withheld there. An access key can stand some rows away from its ID, so the texts are
+searched once more with an ID in place of each marked row. A private key can start further
+up, so in every row below a gap a whole text of nothing but base64 lines is withheld when
 one has 64 characters or more, as every line of a key but its last, and a shorter one when
 the END line of a private key follows (`credential_fields.without_unread_context`).
+
+A table's columns hold the cells of its rows again, with other neighbours. A text in a
+column is shown as the row that holds it shows it (`credential_fields.as_rows_show`). One
+that no row holds is the column's own when every row was read. Otherwise it can be a cell
+of a row that was not, so its text is not shown and its control stays. The selection and the
+window's title are withheld when they hold a text that is not shown and that a label or an
+ID beside it can make a credential (`credential_fields.can_be_named`): a row that says `1`
+or `Budget` leaves them alone. The text a selection lies in is judged as its own record is,
+and as one below unread rows when no record has it.
 
 A part of a credential can be selected alone, so the walk hands over the text the
 selection lies in as well (`Snapshot.selected_from`, not kept): the focused element's
@@ -2859,7 +2875,8 @@ nothing says that nothing is in view, and one the app does not have says nothing
 rows count as in view. Positions come from the array (`CFArrayGetFirstIndexOfValue`), with
 no read per row. One allowance of `MAX_CHILDREN_PER_NODE` holds for the container: the
 rows in view with the row on each side of them, then the children that are no rows (a
-header, a column), then the other rows in order.
+header, a column), then the other rows in order. Whether the columns wait is decided by the
+rows the list has, not by those the allowance leaves.
 
 The walk lists the rows in view in place, then the rest of the window, then the other
 rows, then the columns of such a list, which hold the same rows. The last two get at most
@@ -2885,7 +2902,8 @@ lookup walks the same way, but gives the rows out of view the whole of `MAX_WALK
 A window on another Space is walked the same way, and where it is, is asked before the
 first of these reads and after the last. Typing compares two readings of a window by the
 records before the first row out of view (`WalkStats.settled`), since the number of those
-rows depends on how fast the app was.
+rows depends on how fast the app was. When both readings have every such row and column,
+they are compared whole (`Reading.whole`).
 
 **A container's later children keep rows** (`SIBLING_ROWS_HELD`). The macOS walk is
 depth-first, so a window whose first child is a deep subtree (a long sidebar, a table)
@@ -12158,7 +12176,7 @@ Pinned by `test_desktop_agent_drawing_items.py`, `test_desktop_agent_drawing_chi
 | `computer_use/credential_fields.py` | Takes credentials out of the texts of a tree or an app list, read whole and together, before any is cut |
 | `computer_use/render.py` | Tree/app-list rendering, `fingerprint`, secure placeholder |
 | `computer_use/index.py` | `SnapshotIndex`: TTL, cap, `resolve`, `end_turn`, the shared index's sweep of expired entries, drift message, and `ReadAgain`, the drift or stale refusal after which the window is read again |
-| `computer_use/walk_lists_macos.py` | What the macOS walk reads of a list now and what it leaves for the end of the window: `children_of_list`, `children_of_column`, `Reached`, `Later`, `unread_rows` |
+| `computer_use/walk_lists_macos.py` | What the macOS walk reads of a list now and what it leaves for the end of the window: `children_of_list`; and what of a list was not read beside each record: `unread` |
 | `computer_use/tree_cut.py` | Which records a tree over `TREE_RESPONSE_BUDGET` shows: `wanted` (their order), `shown_lines` (the rows, and a line for each gap), platform-free |
 | `computer_use/refresh_diff.py` | The changed-rows refresh behind `computer_use.refresh_diff`: `Shown` (the lines one session was shown of one window), `keep`, `refreshed`, the rules and the words (`REPLACED`, `ONLY_CHANGED`, `GONE_ROWS`), platform-free |
 | `computer_use/window_change.py` | Whether a mutating action closed the window it acted on or opened another one of its app, and the dialog that holds a window's input: `read`, `compare`, `with_opened`, `blocker`, `blocked_line`, `with_blocker`, the two calls `tools._run` makes (`held_notes`, `with_named`, which apply `policy.check_app`) and the words (`WINDOW_CLOSED`, `NEW_WINDOW`, `NOT_READ`, `BLOCKED_BY`), platform-free |

@@ -6,13 +6,14 @@ list, and which of it is in view. The walk (``snapshot_macos._walk``) lists the 
 view in place, with the row on each side of them, everything beside the list next, and
 the other rows last.
 
-:func:`children_of_list` splits one list, and :class:`Unread` says of a record what
+:func:`children_of_list` splits one list, and :func:`unread` says of each record what
 stood beside it and was not read. Nothing here reads a row itself.
 """
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping, NamedTuple
+from bisect import bisect_left
+from typing import Any, Collection, Iterable, Mapping, NamedTuple, Sequence
 
 from kiro_crew.computer_use import macos_ffi
 from kiro_crew.computer_use.tree_cut import AFTER_ROWS
@@ -26,6 +27,8 @@ from kiro_crew.computer_use.types import (
     AX_VALUE,
     AX_VISIBLE_CHILDREN,
     AX_VISIBLE_ROWS,
+    COLUMN_COPY,
+    COLUMN_COPY_CUT,
     TRAIT_EDITABLE,
     TRAIT_EXPANDED,
     TRAIT_SELECTED,
@@ -74,10 +77,10 @@ class Rows(NamedTuple):
     """The rows of one list, by position."""
 
     total: int
-    #: Those in view, or ``None`` when the list does not say.
-    view: "frozenset[int] | None"
     #: Those the walk takes. The child cap leaves the others out.
     kept: frozenset[int]
+    #: Where the columns stand among the list's children.
+    columns: frozenset[int] = frozenset()
 
 
 class Children(NamedTuple):
@@ -97,43 +100,73 @@ class Children(NamedTuple):
         return [child for child, _ in sorted(parts, key=lambda at: at[1])]
 
 
-class Unread:
-    """Which list rows a walk did not finish: those it never took, and those with a place
-    in *left*, their own or that of an element inside them."""
+def unread(
+    lists: Mapping[tuple[int, ...], Rows],
+    columns: Collection[tuple[int, ...]],
+    left: Iterable[tuple[int, ...]],
+    places: Sequence[tuple[int, ...]],
+    said: Sequence[bool],
+) -> tuple[list[str], int]:
+    """``ElementRec.unread`` of the record at each of *places*, and how many rows were not
+    read whole.
 
-    def __init__(self, lists: Mapping[tuple[int, ...], Rows], left: Iterable[tuple[int, ...]]):
-        self._lists = lists
-        self._read = {at: set(rows.kept) for at, rows in lists.items()}
-        for place in left:
-            for depth, position in enumerate(place):
-                self._read.get(place[:depth], set()).discard(position)
-        self._first = {
-            at: next(i for i in range(rows.total + 1) if i not in self._read[at])
-            for at, rows in lists.items()
-        }
-        self.count = sum(rows.total - len(self._read[at]) for at, rows in lists.items())
+    *columns* are the places of the table columns, *left* those the walk came to and did not
+    list, and *said* tells the records that have a text. What a row holds can stand in the
+    text before or after it. So of every gap in a list, the row with the next text on each
+    side is :data:`UNREAD_BESIDE`, in view or not. The other rows below it are
+    :data:`UNREAD_ABOVE`.
+    """
 
-    def beside(self, place: tuple[int, ...]) -> str:
-        """What was not read near the record at *place*, by the list rows it is in.
+    def rows_around(place: tuple[int, ...]) -> list[tuple[int, ...]]:
+        """The place of each list row *place* is in or is, the outermost first."""
+        return [
+            place[: depth + 1]
+            for depth, position in enumerate(place)
+            if position < AFTER_ROWS and place[:depth] in lists
+        ]
 
-        :data:`UNREAD_BESIDE` for a row right below an unread one, and for a row out of
-        view right above one: nobody knows what it holds, and the person does not see the
-        second. :data:`UNREAD_ABOVE` when only rows further up are missing.
-        """
-        found = ""
-        for depth, position in enumerate(place):
-            rows = self._lists.get(place[:depth])
-            if rows is None or position >= AFTER_ROWS:
-                continue
-            read = self._read[place[:depth]]
-            above = position > 0 and position - 1 not in read
-            below = position + 1 < rows.total and position + 1 not in read
-            hidden = rows.view is not None and position not in rows.view
-            if above or (hidden and below):
-                return UNREAD_BESIDE
-            if self._first[place[:depth]] < position:
-                found = UNREAD_ABOVE
-        return found
+    def column_of(place: tuple[int, ...]) -> tuple[int, ...]:
+        """The place of the column *place* is in or is, or ``()``."""
+        prefixes = (place[: depth + 1] for depth in range(len(place)))
+        return next((prefix for prefix in prefixes if prefix in columns), ())
+
+    # A column holds the rows again, so what it holds stands beside none of them.
+    gaps = [place for place in left if not column_of(place)]
+    parts = {row for gap in gaps for row in rows_around(gap) if row[-1] in lists[row[:-1]].kept}
+    count = len(parts) + sum(rows.total - len(rows.kept) for rows in lists.values())
+    for at, rows in lists.items():
+        before = -1
+        for position in (*sorted(rows.kept), rows.total):
+            if position > before + 1:
+                gaps.append((*at, before + 1))
+            before = position
+
+    first: dict[tuple[int, ...], tuple[int, ...]] = {}
+    beside: set[tuple[int, ...]] = set()
+    texts = sorted(
+        place for place, has_text in zip(places, said) if has_text and not column_of(place)
+    )
+    for gap in gaps:
+        cut = {row[:-1] for row in rows_around(gap)}
+        for at in cut:
+            first[at] = min(gap, first.get(at, gap))
+        after = bisect_left(texts, gap)
+        for near in texts[max(after - 1, 0) : after + 1]:
+            around = rows_around(near)
+            if any(row[:-1] in cut for row in around):
+                beside.add(around[-1])
+
+    def mark(place: tuple[int, ...]) -> str:
+        column = column_of(place)
+        if column and column != place:
+            return COLUMN_COPY_CUT if column[:-1] in first else COLUMN_COPY
+        around = rows_around(place)
+        if around and around[-1] in beside:
+            return UNREAD_BESIDE
+        below = any(first.get(row[:-1], place) < place for row in around)
+        return UNREAD_ABOVE if below else ""
+
+    return [mark(place) for place in places], count
 
 
 def dedup_against(seen: list, found: list, limit: int) -> list:
@@ -258,10 +291,14 @@ def children_of_list(element: Any, limit: int, *, from_the_top: bool = False) ->
     dropped = {position for _, position in later[room:]}
     del later[room:]
     kept = frozenset(position for _, position in rows.kept if position not in dropped)
-    columns: list[tuple[Any, int]] = []
-    for at, child in enumerate(beside):
-        # A column holds the rows out of view too, so it is as slow as they are.
-        late = later and macos_ffi.ax_str(child, AX_ROLE) == AX_COLUMN_ROLE
-        (columns if late else now).append((child, AFTER_ROWS + at))
+    placed = [(child, AFTER_ROWS + at) for at, child in enumerate(beside)]
+    columns = [at for at in placed if macos_ffi.ax_str(at[0], AX_ROLE) == AX_COLUMN_ROLE]
+    read = Rows(rows.total, kept, frozenset(position for _, position in columns))
+    # A column holds the rows out of view too, so it is as slow as they are, those the cap
+    # left out included.
+    if rows.visible is None or len(rows.around) == rows.total:
+        columns = []
+    late = {position for _, position in columns}
+    now += [at for at in placed if at[1] not in late]
     capped = more or len(kept) < rows.total or room == 0
-    return Children(now, later, columns, Rows(rows.total, rows.visible, kept), capped)
+    return Children(now, later, columns, read, capped)

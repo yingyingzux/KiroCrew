@@ -30,6 +30,7 @@ from dataclasses import dataclass, replace
 from kiro_crew.computer_use import credential_fields, policy, tree_cut, walk_stop
 from kiro_crew.computer_use.types import (
     CAPTURE_FAILED_NOTE,
+    COLUMN_COPY,
     DEPTH_NOTE,
     FOCUS_MARKER,
     FOCUS_NOTE,
@@ -51,7 +52,6 @@ from kiro_crew.computer_use.types import (
     UNLISTED_ACTIONS,
     UNLISTED_APPS_NOTE,
     UNREAD_ABOVE,
-    UNREAD_BESIDE,
     WINDOW_ORIGIN_NOTE,
     AppRef,
     ElementRec,
@@ -292,22 +292,10 @@ def cleaned(snap: Snapshot) -> Snapshot:
     searched = [tuple(map(credential_fields.ends, row)) for row in (ahead, *rows)]
     given = searched[1:]
     unread = [rec.unread for rec in snap.elements]
-    if any(unread):
-        *given, (source,) = credential_fields.without_unread_context(
-            [*given, (source,)], [*unread, UNREAD_ABOVE]
-        )
     heading, *texts, source_left, (selection,) = credential_fields.clean_rows(
-        [searched[0], *given, (source,), (picked,)]
+        [*searched, (source,), (picked,)], ["", *unread, _unread_near_source(snap), ""]
     )
-    # It was searched with the others, since it can say what those hold.
-    texts = [
-        (
-            tuple(credential_fields.BESIDE_UNREAD if text else text for text in row)
-            if missing == UNREAD_BESIDE
-            else row
-        )
-        for row, missing in zip(texts, unread)
-    ]
+    texts = credential_fields.as_rows_show(given, texts, unread)
     if source != snap.selected_from or _lost(picked, [(source,)], [source_left]):
         # A part of a credential, or where in so long a text it lies is not known.
         selection = credential_fields.WITHHELD
@@ -334,12 +322,32 @@ def cleaned(snap: Snapshot) -> Snapshot:
         for pair, rec in zip(texts, shown.elements)
         if not rec.secure
     ]
-    given = [row for row, rec in zip(searched[1:], snap.elements) if not rec.secure]
+    given = [row for row, rec in zip(given, snap.elements) if not rec.secure]
+    given = [
+        tuple(text if _tells(text, said) else "" for text, said in zip(row, shows))
+        for row, shows in zip(given, left)
+    ]
     if _lost(picked, given, left):
         shown = replace(shown, selected_text=credential_fields.WITHHELD)
     if shown.heading is not None and _lost(snap.window_title, given, left):
         shown = replace(shown, heading=(*shown.heading[:2], credential_fields.WITHHELD))
     return shown
+
+
+def _tells(text: str, said: str) -> bool:
+    """Whether a title or a selection that holds *text* can tell what *said* leaves out: a
+    number or a word beside an unread row is no secret, and stands in many a title."""
+    return said != credential_fields.BESIDE_UNREAD or credential_fields.can_be_named(text)
+
+
+def _unread_near_source(snap: Snapshot) -> str:
+    """What was not read near the text the selection lies in: as for the record that has it,
+    or, for a text of no record, above it when a list was not read whole."""
+    for rec in snap.elements:
+        if rec.focused and rec.value == snap.selected_from:
+            return rec.unread
+    cut = any(rec.unread not in ("", COLUMN_COPY) for rec in snap.elements)
+    return UNREAD_ABOVE if cut else ""
 
 
 def _as_a_reply_shows(snap: Snapshot) -> Snapshot:
@@ -406,9 +414,10 @@ def _lost(
     if _times(after, part) < _times(before, part):
         return True
     flat = "".join(part.split())
+    withheld = (credential_fields.WITHHELD, credential_fields.BESIDE_UNREAD)
     texts = zip((t for row in before for t in row), (t for row in after for t in row))
     return any(
-        left == credential_fields.WITHHELD != given and "".join(given.split()) in flat
+        left in withheld and left != given and "".join(given.split()) in flat
         for given, left in texts
         if given.strip()
     )

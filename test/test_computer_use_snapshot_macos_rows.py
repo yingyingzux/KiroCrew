@@ -39,7 +39,7 @@ from kiro_crew.computer_use import (
 from kiro_crew.computer_use.types import ElementRec, Snapshot
 from kiro_crew.platform.context import current_context, scoped_context
 from kiro_crew.platform.defaults import DefaultCredentialPolicy
-from kiro_crew.testing.synthetic_credentials import aws_secret
+from kiro_crew.testing.synthetic_credentials import aws_secret, synth
 
 pytestmark = pytest.mark.usefixtures("fresh_darwin_libc_handles")
 
@@ -65,6 +65,35 @@ def _table(fakes: _Fakes, rows: list[int], visible: list[int]) -> int:
     if visible:
         _see(fakes, table, visible)
     return table
+
+
+def _column(fakes: _Fakes, cells: list[int]) -> int:
+    column = _stage_element(fakes, {"role": "AXColumn"})
+    _see(fakes, column, cells, "AXChildren")
+    return column
+
+
+def _with_columns(fakes: _Fakes, lines: "list[tuple[str, ...]]", visible: "slice | None") -> int:
+    """A window with a table of *lines*, whose columns hold the cells of the rows again."""
+    cells = [
+        [_stage_element(fakes, {"role": "AXStaticText", "value": text}) for text in line]
+        for line in lines
+    ]
+    rows = [_stage_element(fakes, {"role": "AXRow"}) for _ in lines]
+    for row, own in zip(rows, cells):
+        _see(fakes, row, own, "AXChildren")
+    table = _table(fakes, rows, rows[visible] if visible else [])
+    columns = [_column(fakes, [own[at] for own in cells]) for at in range(len(lines[0]))]
+    _see(fakes, table, [*rows, *columns], "AXChildren")
+    return _beside(fakes, table)
+
+
+def _shown(window: int, **budget: int) -> "tuple[list[str], str]":
+    """The texts a read gives, and the reply."""
+    with macos_ffi.ax_read_scope():
+        records, stats = _walked(window, **budget)
+    snap = Snapshot(app=_APP, elements=records, truncated=stats.truncated)
+    return _texts(render.cleaned(snap).elements), render.render_tree(snap, text_limit=500)
 
 
 def _beside(fakes: _Fakes, *first: int) -> int:
@@ -162,10 +191,9 @@ def test_no_row_is_shown_without_the_one_above_it(
         read = [int(text[4:]) for text in _texts(records) if text.startswith("Row")]
         shown = [int(text[4:]) for text in _texts(snap.elements) if text.startswith("Row")]
         assert [at for at in shown if at and at - 1 not in read] == []
-        out_of_view = [at for at in shown if at not in (5, 6, 7) and at != 11]
-        assert [at for at in out_of_view if at + 1 not in read] == []
+        assert [at for at in shown if at != 11 and at + 1 not in read] == []
         seen.add(tuple(shown))
-    assert len(seen) > 2
+    assert len(seen) > 1
 
 
 def test_a_row_whose_neighbour_was_not_read_says_so(fakes: _Fakes, no_time_for_the_rest: None):
@@ -185,6 +213,90 @@ def test_a_value_named_by_the_row_below(fakes: _Fakes, no_time_for_the_rest: Non
     _beside(fakes, _table(fakes, rows, rows[1:3]))
     tree = render.render_tree(snapshot_macos.build_snapshot(_APP, _req()), text_limit=500)
     assert secret.strip('"')[:12] not in tree and '"Next"' in tree
+
+
+_KEY_ID = "aws_access_key_id = AKIA" + "QX7LM2PW9ZZT4RVB"
+
+
+@pytest.mark.parametrize("cap", [512, 4])
+def test_a_secret_in_view_waits_for_the_row_below_it(
+    fakes: _Fakes, monkeypatch: pytest.MonkeyPatch, cap: int
+):
+    """Both are in view, and the read stops between them, at every point it can."""
+    monkeypatch.setattr(snapshot_macos, "MAX_CHILDREN_PER_NODE", cap)
+    secret = aws_secret()
+    lines = [("Top", "a"), ("Mid", "b"), ("Key", f'"{secret}"'), ("ID", _KEY_ID), ("End", "c")]
+    window = _with_columns(fakes, lines, slice(1, 5))
+    told = set()
+    for reads in range(1, 700, 3):
+        with pytest.MonkeyPatch.context() as patch:
+            _stop_after(patch, reads)
+            texts, tree = _shown(window)
+        assert secret[:12] not in tree, reads
+        told.update(texts)
+    for nodes in range(1, 40):
+        assert secret[:12] not in _shown(window, max_nodes=nodes)[1], nodes
+    assert {"Mid", credential_fields.BESIDE_UNREAD} <= told
+
+
+def test_a_secret_whose_id_is_two_rows_away(fakes: _Fakes, no_time_for_the_rest: None):
+    """An unread row stands behind the row above those in view."""
+    secret = aws_secret()
+    lines = [_KEY_ID, "Example user", f'"{secret}"', "Next", "Last", "More", "End"]
+    rows = [_row(fakes, line) for line in lines]
+    window = _beside(fakes, _table(fakes, rows, rows[2:4]))
+    texts, tree = _shown(window)
+    assert secret[:12] not in tree and "Next" in texts
+
+
+@pytest.mark.parametrize("seen", [1, 2], ids=["alone", "with-a-line-before"])
+def test_the_last_line_of_a_key_whose_end_stands_above_an_unread_row(
+    fakes: _Fakes, no_time_for_the_rest: None, seen: int
+):
+    """Its first lines were not read, and the END line is the row below those in view."""
+    dashes, last = "-" * 5, synth(44, "abcdefghijkmnpqrstuvwxyz23456789", 5)
+    lines = [f"{dashes}BEGIN PRIVATE" + f" KEY{dashes}", *(_key_line(i) for i in range(4)), last]
+    lines += [f"{dashes}END PRIVATE" + f" KEY{dashes}", "After it", "End"]
+    rows = [_row(fakes, line) for line in lines]
+    window = _beside(fakes, _table(fakes, rows, rows[6 - seen : 6]))
+    texts, tree = _shown(window)
+    assert last[:12] not in tree and credential_fields.WITHHELD in texts
+
+
+class TestAListInsideARow:
+    def _nested(self, fakes: _Fakes, inner_seen: int) -> int:
+        inner_rows = [_row(fakes, f"Inner {i}") for i in range(6)]
+        rows = [_row(fakes, f"Outer {i}") for i in range(4)]
+        _see(fakes, rows[1], [_table(fakes, inner_rows, inner_rows[:inner_seen])], "AXChildren")
+        return _beside(fakes, _table(fakes, rows, rows))
+
+    def test_only_the_rows_at_the_gap_are_left_out(self, fakes: _Fakes, no_time_for_the_rest: None):
+        hidden = credential_fields.BESIDE_UNREAD
+        texts, _tree = _shown(self._nested(fakes, 2))
+        assert texts == [
+            "Outer 0",
+            "Inner 0",
+            "Inner 1",
+            hidden,
+            hidden,
+            "Outer 3",
+            "The open item",
+        ]
+
+    def test_the_child_cap_makes_a_gap_too(self, fakes: _Fakes, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(snapshot_macos, "MAX_CHILDREN_PER_NODE", 5)
+        hidden = credential_fields.BESIDE_UNREAD
+        texts, _tree = _shown(self._nested(fakes, 0))
+        assert texts[4:] == ["Inner 3", hidden, hidden, "Outer 3", "The open item"]
+
+
+def test_a_row_with_no_text_does_not_stand_for_a_neighbour(
+    fakes: _Fakes, no_time_for_the_rest: None
+):
+    rows = [_row(fakes, text) for text in ("Top", "Next", "", "In view", "Mid", "Low", "End")]
+    texts, _tree = _shown(_beside(fakes, _table(fakes, rows, rows[3:5])))
+    hidden = credential_fields.BESIDE_UNREAD
+    assert texts == [hidden, "Mid", hidden, "The open item"]
 
 
 def test_a_key_in_rows_without_a_name_of_their_own(fakes: _Fakes, no_time_for_the_rest: None):
@@ -230,7 +342,24 @@ def test_a_window_reads_the_same_however_many_rows_there_was_time_for(
         return type_text_macos._read_window(_APP, None, "open")
 
     quick, slow = read(math.inf), read(0.0)
-    assert slow == quick and slow is not None and slow.shown == 1
+    assert type_text_macos._same(slow, quick) and slow is not None and slow.shown == 1
+
+
+@pytest.mark.parametrize("seconds", [math.inf, 0.0], ids=["read", "not-read"])
+def test_text_that_only_a_column_shows_counts_when_both_readings_have_it(
+    fakes: _Fakes, monkeypatch: pytest.MonkeyPatch, seconds: float
+):
+    rows = [_row(fakes, f"Row {i}") for i in range(9)]
+    table = _table(fakes, rows, rows[5:7])
+    cell = _stage_element(fakes, {"role": "AXStaticText", "value": "old"})
+    _see(fakes, table, [*rows, _column(fakes, [cell])], "AXChildren")
+    _beside(fakes, table)
+    monkeypatch.setattr(snapshot_macos, "MAX_UNSEEN_ROWS_SECS", seconds)
+    before = type_text_macos._read_window(_APP, None, "new")
+    fakes.ax.attrs[(cell, "AXValue")] = fakes.new_string("new")
+    after = type_text_macos._read_window(_APP, None, "new")
+    assert before is not None and after is not None
+    assert type_text_macos._same(before, after) is (seconds == 0.0)
 
 
 class _Unasked(DefaultCredentialPolicy):
@@ -547,6 +676,67 @@ class TestTheColumnsOfAList:
         records, _stats = _walked(self._with_column(fakes, [_row(fakes, "Row 0")], []))
         assert [rec.index for rec in records] == list(range(len(records)))
         assert [rec.title for rec in records if rec.title][-1] == "Only here"
+
+    @pytest.mark.parametrize("seconds", [math.inf, 0.0])
+    @pytest.mark.parametrize("visible", [None, slice(1, 4)], ids=["all", "scrolled"])
+    def test_a_token_is_no_more_shown_there_than_in_its_row(
+        self,
+        fakes: _Fakes,
+        monkeypatch: pytest.MonkeyPatch,
+        visible: "slice | None",
+        seconds: float,
+    ):
+        monkeypatch.setattr(snapshot_macos, "MAX_UNSEEN_ROWS_SECS", seconds)
+        token = "qx7-lm2." + "pw9zz-k4"
+        lines = [("Name", f"v{i}") for i in range(7)]
+        lines[2] = ("Authorization: Bearer", token)
+        texts, tree = _shown(_with_columns(fakes, lines, visible))
+        assert token not in tree and "v1" in texts and "v3" in texts
+        if seconds:
+            assert credential_fields.WITHHELD in texts and texts.count("v3") == 2
+
+    def test_a_column_among_the_rows_is_known_too(self, fakes: _Fakes):
+        """A table with no ``AXRows``: its children are the rows and the columns."""
+        token = "qx7-lm2." + "pw9zz-k4"
+        lines = [("Name", "v0"), ("Authorization: Bearer", token), ("Name", "v2")]
+        window = _with_columns(fakes, lines, None)
+        for key in [key for key in fakes.ax.attrs if key[1] == "AXRows"]:
+            del fakes.ax.attrs[key]
+        texts, tree = _shown(window)
+        assert token not in tree and texts.count("v2") == 2
+
+    def test_a_copy_of_a_row_past_the_cap_is_not_shown(
+        self, fakes: _Fakes, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The column takes as many children as the table, which shares its own with it."""
+        monkeypatch.setattr(snapshot_macos, "MAX_CHILDREN_PER_NODE", 5)
+        lines = [(f"v{i}",) for i in range(9)]
+        texts, _tree = _shown(_with_columns(fakes, lines, slice(0, 2)))
+        # Five of the table: rows 0 to 3 and the column. The column takes rows 0 to 4.
+        hidden = credential_fields.BESIDE_UNREAD
+        assert texts == [
+            "v0",
+            "v1",
+            "v2",
+            hidden,
+            "v0",
+            "v1",
+            "v2",
+            hidden,
+            hidden,
+            "The open item",
+        ]
+
+    def test_they_wait_when_the_cap_leaves_no_row_out_of_view(
+        self, fakes: _Fakes, monkeypatch: pytest.MonkeyPatch, no_time_for_the_rest: None
+    ):
+        monkeypatch.setattr(snapshot_macos, "MAX_CHILDREN_PER_NODE", 5)
+        lines = [(f"v{i}", f"w{i}") for i in range(9)]
+        window = _with_columns(fakes, lines, slice(0, 2))
+        records, stats = _walked(window)
+        assert _by_index(records)[-1] == "The open item"
+        assert "AXColumn" not in [rec.role for rec in records]
+        assert stats.stop == walk_stop.COLUMNS
 
     def test_a_note_says_when_one_was_not_finished(self, fakes: _Fakes, no_time_for_the_rest: None):
         rows = [_row(fakes, f"Row {i}") for i in range(6)]

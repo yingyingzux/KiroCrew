@@ -682,3 +682,65 @@ class TestAKeyThatNothingOpens:
         rows = [("", opened), ("", "not known"), ("", self._LONG)]
         left = credential_fields.without_unread_context(rows, ["", "beside", "above"])
         assert left[2] == ("", credential_fields.WITHHELD)
+
+
+class TestATextBesideAnUnreadRow:
+    """It is searched, and not shown, and nor is what repeats it."""
+
+    _TOKEN = "qx7-lm2." + "pw9zz-k4"
+
+    def _snap(self, beside: str, **changes: object) -> Snapshot:
+        snap = _rows("Inbox", beside, "Next", "Save", **changes)
+        marks = ("", "beside", "above", "")
+        elements = tuple(replace(rec, unread=mark) for rec, mark in zip(snap.elements, marks))
+        return replace(snap, elements=elements)
+
+    def _tree(self, snap: Snapshot) -> str:
+        return render.render_tree(snap, text_limit=_LIMIT)
+
+    @pytest.mark.parametrize("picked", ["{}", "Label of it\n{}\nNext", "7-lm2.pw"])
+    def test_a_selection_does_not_tell_it(self, picked: str):
+        """In a page the text the selection lies in is not known."""
+        tree = self._tree(self._snap(self._TOKEN, selected_text=picked.format(self._TOKEN)))
+        assert "lm2.pw" not in tree and "Selected text: [[REDACTED" in tree
+
+    def test_a_title_does_not_tell_it(self):
+        tree = self._tree(self._snap(self._TOKEN, window_title=f"{self._TOKEN} - Editor"))
+        assert "lm2.pw" not in tree and '"Next"' in tree
+
+    def test_a_button_whose_name_is_not_shown_has_none_for_a_fast_run(self):
+        window = structured.export(render.cleaned(self._snap("Delete")))
+        assert [row.name for row in window.rows] == ["Inbox", "", "Next", "Save"]
+
+    @pytest.mark.parametrize("beside", ["1", "Budget", "Meeting notes"])
+    def test_an_ordinary_one_leaves_title_and_selection_alone(self, beside: str):
+        title = "Budget 2021, Meeting notes"
+        tree = self._tree(self._snap(beside, window_title=title, selected_text=title))
+        assert f'Window: "{title}"' in tree and f"Selected text: [{title}]" in tree
+        assert credential_fields.BESIDE_UNREAD in tree
+
+    @pytest.mark.parametrize("source", ["shown", "in-no-record"])
+    def test_a_selection_in_an_editor_beside_a_list(self, source: str):
+        """A long word below unread rows is withheld, and the editor stands below none."""
+        checksum = "3f" * 32
+        snap = self._snap("Row", selected_text=checksum[:20], selected_from=checksum)
+        if source == "shown":
+            editor = ElementRec(index=4, role="AXTextArea", value=checksum, focused=True)
+            snap = replace(snap, elements=(*snap.elements, editor))
+        shown = f"Selected text: [{checksum[:20]}]" in self._tree(snap)
+        assert shown is (source == "shown")
+
+    def test_a_selection_in_the_row_itself(self):
+        snap = self._snap("Row", selected_text="Token", selected_from="My Token")
+        row = replace(snap.elements[1], value="My Token", focused=True)
+        elements = (snap.elements[0], row, *snap.elements[2:])
+        assert "Token" not in self._tree(replace(snap, elements=elements))
+
+    def test_a_column_shows_a_text_as_its_row_does(self):
+        gone, hidden = credential_fields.WITHHELD, credential_fields.BESIDE_UNREAD
+        rows = [("a",), ("b",), ("c",), ("a",), ("b",), ("c",), ("own",), ("",)]
+        left = [("a",), (gone,), (hidden,), *rows[3:]]
+        for mark, own in (("copy", "own"), ("copy of a part", hidden)):
+            marks = ["", "", "beside", *[mark] * 5]
+            shown = credential_fields.as_rows_show(rows, left, marks)
+            assert [text for (text,) in shown[3:]] == ["a", gone, hidden, own, ""]

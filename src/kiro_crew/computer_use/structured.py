@@ -35,7 +35,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, NoReturn
 
 from kiro_crew import credential_cut
-from kiro_crew.computer_use import effect, render
+from kiro_crew.computer_use import credential_fields, effect, render
 from kiro_crew.computer_use.types import (
     ERROR_PREFIX,
     AppRef,
@@ -236,6 +236,10 @@ def _collecting(only: "Only | None", leave: "Leave | None") -> "Iterator[_Call]"
         yield call
     finally:
         _local.call = previous
+
+
+def _taken_out(name: str) -> bool:
+    return "[REDACTED" in name or name == credential_fields.BESIDE_UNREAD
 
 
 def name_of(rec: ElementRec) -> str:
@@ -444,7 +448,7 @@ def _row(rec: ElementRec, shown: ElementRec) -> Row:
         label=shown.title or ("" if rec.short_role in FIELD_ROLES else shown.value),
         held="" if rec.described else shown.value,
         # What is left of a redacted name does not say what a press does.
-        name=name if len(name) <= FIELD_CHARS and "[REDACTED" not in name else "",
+        name=name if len(name) <= FIELD_CHARS and not _taken_out(name) else "",
         actions=rec.actions,
         enabled=rec.enabled,
         toggles=rec.toggles,
