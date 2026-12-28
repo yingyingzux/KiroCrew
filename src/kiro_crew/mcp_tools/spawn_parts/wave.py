@@ -726,8 +726,10 @@ class _SubAgentsStep(DeferredTool):
         ``sanitize_response`` cuts the TAIL off a reply over *max_len*, where the
         call's own *records* follow the member *results*, and the records reach the
         caller nowhere else. So over the cap the cut is made in the results, with the
-        same mark, and the records follow it whole within *max_len*; records that
-        alone do not fit leave the ordinary cut. On the class: a module-level name
+        same mark, and the records follow it whole within *max_len*. Records that
+        alone do not fit leave the reply to a later cut: the transport's keeps the
+        first *max_len*, so members are judged against that, while an engine that takes
+        less may show only the two ends, so none is carried. On the class: a module-level name
         would need an entry in the ``mcp_tools.spawn`` facade manifest. Without *max_len*
         the cut is what the calling engine takes (``mcp_reply_limit``); below the
         transport's it is always made here, so a member counted as carried is.
@@ -747,6 +749,8 @@ class _SubAgentsStep(DeferredTool):
                 while length(kept) > budget:
                     kept = kept[: len(kept) - (length(kept) - budget + 1) // 2]
                 return kept + cls._CUT_MARK + tail, carried
+            if limited():
+                return whole, []
         return whole, _carried_in_reply(blocks, block_of, max_len=max_len)
 
     def _collect(self) -> str:

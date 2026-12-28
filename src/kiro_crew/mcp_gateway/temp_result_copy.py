@@ -17,8 +17,8 @@ without following a link (``dir_fd`` plus ``O_NOFOLLOW`` on POSIX), and only a
 regular file with one link is copied. A FIFO, a socket or a device is refused; it is opened ``O_NONBLOCK``
 so a FIFO cannot hang the copy. Anything refused leaves the result as it was. On
 Windows no shared backend is sandboxed (``backend._sandboxed_backend_argv``), so
-the server can already read every file the gateway can; the checks there are
-plain path checks.
+the server can already read every file the gateway can; the checks of what it
+named are plain path checks there.
 
 Every copy is created, and every copied folder removed, relative to one handle of
 ``mcp_spill/`` opened without following a link (:class:`_Dest`).
@@ -225,78 +225,77 @@ def _first_names(entries: Iterable[str]) -> tuple[list[str], int]:
 
 
 class _Dest:
-    """A folder the copy writes into, held open where the platform allows.
+    """A folder the copy writes into, held open without following a link.
 
-    On POSIX the folder is opened once with ``O_NOFOLLOW`` and every name is
-    created, removed and opened relative to that fd, so every call reaches the
-    folder that was opened. On Windows (no ``dir_fd``) names are joined to the
-    path; neither the server nor a chat is sandboxed there.
+    Every name is created, removed and opened through the pin
+    (``platform_compat.PinnedDirectory``), so every call reaches the folder that was
+    opened: relative to its fd on POSIX. On Windows (no ``dir_fd``) the pin keeps the
+    folder and those above it from being renamed or deleted, and each entry it opens
+    is checked to sit in that folder.
     """
 
-    def __init__(self, path: Path, fd: Optional[int]) -> None:
+    def __init__(self, path: Path, held: platform_compat.PinnedDirectory) -> None:
         self.path = path
-        self.fd = fd
-
-    def _name(self, name: str) -> Any:
-        return name if self.fd is not None else self.path / name
+        self.held = held
 
     def create(self, name: str) -> int:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-        return os.open(self._name(name), flags, 0o600, dir_fd=self.fd)
+        return self.held.create_file(name)
 
     def unlink(self, name: str) -> None:
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(self._name(name), dir_fd=self.fd)
+            self.held.unlink(name)
 
     def subfolder(self, name: str) -> "_Dest":
-        os.mkdir(self._name(name), 0o700, dir_fd=self.fd)
-        if self.fd is None:
-            platform_compat.restrict_dir_to_owner(self.path / name)
-            return _Dest(self.path / name, None)
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        return _Dest(self.path / name, os.open(name, flags, dir_fd=self.fd))
+        if _WINDOWS:
+            os.mkdir(self.path / name, 0o700)
+        else:
+            os.mkdir(name, 0o700, dir_fd=self.held.fileno())
+        folder = _Dest(self.path / name, self.held.child(name))
+        if _WINDOWS:
+            try:
+                platform_compat.restrict_dir_to_owner(folder.path)
+            except BaseException:
+                folder.close()
+                raise
+        return folder
 
     def remove_tree(self, name: str) -> None:
-        if self.fd is None:
-            platform_compat.rmtree_force(self.path / name)
-        else:
-            shutil.rmtree(name, dir_fd=self.fd, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            with self.held.child(name) as folder:
+                _empty(folder)
+            self.held.rmdir(name)
 
     def free_bytes(self) -> int:
-        if self.fd is None:
+        if _WINDOWS:
             return shutil.disk_usage(self.path).free
-        info = os.fstatvfs(self.fd)
+        info = os.fstatvfs(self.held.fileno())
         return info.f_bavail * info.f_frsize
 
     def close(self) -> None:
-        if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
+        self.held.close()
 
 
 def _open_spill_dir() -> _Dest:
+    """The spill folder, made when absent, owner-only and held open until ``close``."""
     directory = spill._spill_dir()
-    if _WINDOWS:
-        if platform_compat.is_link_or_junction(directory):
-            raise _Refused("the spill folder is a link")
-        platform_compat.make_owner_only_dir(directory)
-        return _Dest(directory, None)
     with contextlib.suppress(FileExistsError):
         os.mkdir(directory, 0o700)  # mkdir never follows a link at the name
     try:
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        held = platform_compat.pinned_directory(directory, links_only=True)
     except OSError as exc:
         raise _Refused(f"the spill folder is not a plain folder ({exc.strerror})") from exc
     try:
-        if os.fstat(fd).st_uid != platform_compat.effective_uid():
-            raise _Refused("the spill folder belongs to another account")
         # Owner-only: the folder holds tool results, which may carry secrets.
-        os.fchmod(fd, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # noqa: E501  # fmt: skip
+        if _WINDOWS:
+            platform_compat.make_owner_only_dir(directory)
+            return _Dest(directory, held)
+        if os.fstat(held.fileno()).st_uid != platform_compat.effective_uid():
+            raise _Refused("the spill folder belongs to another account")
+        os.fchmod(held.fileno(), 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # noqa: E501  # fmt: skip
     except BaseException:
-        os.close(fd)
+        held.close()
         raise
-    return _Dest(directory, fd)
+    return _Dest(directory, held)
 
 
 def _open_posix(temp_dir: Path, parts: list[str]) -> int:

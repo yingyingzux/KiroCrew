@@ -94,7 +94,8 @@ call, and a model that does not make it goes on from two scraps.
    cursor or note names the rest: `session_read_message`, `get_chat_session`, a page of a
    Bot's memories, `crew_log_read`, `learn_list`, the work and session ledgers, a skill
    read, `sessions_overview`, and `spawn_sub_agents`, whose members past the cut arrive as
-   ordinary completions. No gateway route names a size.
+   ordinary completions. When its closing records alone pass the limit, every member does.
+   A ledger read or an `accept_eval` answer up to the limit is not trimmed. No gateway route names a size.
 4. Every other answer passes `fit_answer`, the dispatcher's last step. One over the limit is
    saved and shortened by the same functions as Layer 2 (`spill.save_text`,
    `spill.shortened`), with its last 1,500 characters kept too, where an answer says how to
@@ -177,7 +178,7 @@ no brokered path renders resource blobs to the model today.
 
 ### Spill file format
 
-- **Directory:** `<data home>/mcp_spill/` (mode 0700; `KIROCREW_HOME`, default `~/.kiro/crew`)
+- **Directory:** `<data home>/mcp_spill/` (mode 0700; `KIROCREW_HOME`, default `~/.kiro/crew`), held open without following a link (`platform_compat.pinned_directory`) from before its permissions are set until the file is written or removed. A folder that cannot be held gets no file, and the response is forwarded unmodified
 - **Filename:** `<server>-<request_id>-<timestamp>.txt`
 - **Content:** The full text of the result's text items, plain UTF-8
 - **Cleanup:** Files older than 24h are deleted on gatewayd startup and hourly while it runs

@@ -213,6 +213,42 @@ class TestOtherToolsThatPage:
             assert carried == (["a"] if first < _LIMIT - 24 else [])
             assert not carried or "a" * first in answer
 
+    def test_no_result_is_carried_when_the_closing_records_fill_the_reply(self, on_kas: Path):
+        """The engine shows only the two ends of such a reply, or the last step does."""
+        from kiro_crew.mcp_tools.spawn_parts import wave
+
+        fits = next(v for v in vars(wave).values() if hasattr(v, "_fit_reply"))._fit_reply
+        refused = json.dumps({"status": "spawn_errors", "errors": ["\u5b57" * 60] * 90})
+        answer, carried = fits(["a" * 2_000], [refused], {"a": 0})
+        assert _units(refused) > _LIMIT and "a" * 2_000 not in _model_reads(answer)
+        assert carried == []
+
+    def test_with_no_limit_records_that_fill_the_reply_leave_the_first_result_carried(
+        self, home: Path
+    ):
+        """The transport keeps the head, and with it the result."""
+        from kiro_crew.mcp_tools.spawn_parts import wave
+
+        fits = next(v for v in vars(wave).values() if hasattr(v, "_fit_reply"))._fit_reply
+        answer, carried = fits(["a" * 2_000], ["r" * MAX_RESPONSE_LEN], {"a": 0})
+        assert carried == ["a"] and "a" * 2_000 in _model_reads(answer[:2_500])
+
+    def test_a_ledger_the_engine_takes_whole_keeps_its_events(
+        self, on_kas: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from kiro_crew import mcp_core, mcp_work
+
+        board = {"items": [{"item_id": "it_1", "state": "open", "events": [{"text": ""}]}]}
+        event = board["items"][0]["events"][0]
+        event["text"] = "e" * (29_500 - len(mcp_work._render(board)))
+        monkeypatch.setattr(mcp_core, "_resolve_session_key_strict", lambda: "chat-1")
+        monkeypatch.setattr(mcp_work, "_get", lambda *_a, **_k: json.loads(json.dumps(board)))
+        answer = mcp_work._call_tool("work_ledger_read", {})
+        assert _units(answer) == 29_500 and json.loads(answer) == board
+        event["text"] += "e" * 500
+        trimmed = mcp_work._call_tool("work_ledger_read", {})
+        assert json.loads(trimmed)["dropped_events_for"] == ["it_1"]
+
     def test_a_sub_agents_result_past_the_cut_is_left_for_its_completion(self, on_kas: Path):
         from kiro_crew.mcp_tools.spawn_parts import wave
 
@@ -289,11 +325,17 @@ class TestTheLastStep:
         assert fit_answer(self._LINES, _LIMIT, "s") is self._LINES
         assert list((home / "mcp_spill").iterdir()) == []
 
-    @pytest.mark.skipif(platform_compat.IS_WINDOWS, reason="names are joined to the path there")
+    @pytest.mark.skipif(platform_compat.IS_WINDOWS, reason="an open folder is not renamed there")
+    @pytest.mark.parametrize("windows_route", [False, True])
     def test_a_folder_swapped_for_a_link_after_the_check_gets_nothing(
-        self, home: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+        self,
+        home: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        windows_route: bool,
     ):
         """The file goes into the folder that was opened, not to where the name points now."""
+        monkeypatch.setattr(temp_result_copy, "_WINDOWS", windows_route)
         elsewhere = tmp_path_factory.mktemp("elsewhere")
         opened = temp_result_copy._open_spill_dir
 
@@ -307,6 +349,43 @@ class TestTheLastStep:
         # And no answer names a file that is not there.
         assert fit_answer(self._LINES, _LIMIT, "s") is self._LINES
         assert list(elsewhere.iterdir()) == list((home / "moved").iterdir()) == []
+
+    def test_the_folder_is_held_before_its_permissions_change(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """On the route Windows takes, where the change goes by the folder's name."""
+        monkeypatch.setattr(temp_result_copy, "_WINDOWS", True)
+        pinned: list[str] = []
+        pin, tighten = platform_compat.pinned_directory, platform_compat.make_owner_only_dir
+        monkeypatch.setattr(
+            platform_compat,
+            "pinned_directory",
+            lambda path, **kw: (pinned.append(str(path)), pin(path, **kw))[1],
+        )
+
+        def tightened(path: Path) -> None:
+            assert pinned == [str(path)]
+            tighten(path)
+
+        monkeypatch.setattr(platform_compat, "make_owner_only_dir", tightened)
+        assert re.search(_PATH, fit_answer(self._LINES, _LIMIT, "s"))
+
+    @pytest.mark.skipif(not platform_compat.IS_WINDOWS, reason="share modes are Windows-only")
+    def test_on_windows_the_folder_cannot_be_swapped_while_an_answer_is_saved(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        opened = temp_result_copy._open_spill_dir
+
+        def held() -> object:
+            folder = opened()
+            for name in (home / "mcp_spill", home):
+                with pytest.raises(OSError):
+                    os.rename(name, name.with_name(name.name + "-moved"))
+            return folder
+
+        monkeypatch.setattr(temp_result_copy, "_open_spill_dir", held)
+        answer = fit_answer(self._LINES, _LIMIT, "s")
+        assert Path(re.search(_PATH, answer)[1]).read_text(encoding="utf-8") == self._LINES
 
     def test_an_operator_who_keeps_no_answers_in_files_gets_none(
         self, home: Path, monkeypatch: pytest.MonkeyPatch
@@ -339,6 +418,17 @@ class TestTheLastStep:
     @pytest.mark.parametrize("value", [None, "", "x", "0", "-5", "10", "100000", "9999999", 1e999])
     def test_a_value_that_is_no_limit_changes_nothing(self, value: object):
         assert _module().limit_in(value) == MAX_RESPONSE_LEN
+
+
+class TestTheLimitOfTheProcessThatRunsTheTests:
+    @pytest.fixture(scope="class", autouse=True)
+    def _inherited(self):
+        with pytest.MonkeyPatch.context() as patch_env:
+            patch_env.setenv(REPLY_LIMIT_ENV, str(_LIMIT))
+            yield
+
+    def test_it_reaches_no_test(self):
+        assert _module().reply_limit() == MAX_RESPONSE_LEN
 
 
 class TestTheLimitReachesTheCall:

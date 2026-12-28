@@ -110,6 +110,7 @@ def save_text(text: str, server_name: str, name: str) -> tuple[str, int]:
             with os.fdopen(fd, "wb") as out:
                 out.write(data)
                 path = _spill_dir().resolve() / filename
+                # On Windows the open folder and those above it cannot be renamed.
                 if not platform_compat.IS_WINDOWS and not os.path.samestat(
                     os.fstat(out.fileno()), os.lstat(path)
                 ):

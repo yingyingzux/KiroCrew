@@ -79,7 +79,7 @@ from urllib.parse import urlencode
 from kiro_crew import mcp_work_once, work_preview, work_verify
 from kiro_crew.mcp_core_parts.gateway import _get, _post
 from kiro_crew.mcp_core_parts.identity import _resolve_session_key, require_strict_session_key
-from kiro_crew.mcp_reply_limit import length, page_limit
+from kiro_crew.mcp_reply_limit import length, limited, page_limit, reply_limit
 from kiro_crew.mcp_shared import call_tool_with_logging, run_mcp_stdio_loop
 from kiro_crew.mcp_work_tool_list import (  # noqa: F401 - served as this module's own
     _CHECK_TOOL_DEFINITIONS,
@@ -271,12 +271,24 @@ def _drop_rank(row: dict[str, Any]) -> tuple[bool, bool, datetime, str]:
     )
 
 
-def fit_ledger(doc: dict[str, Any], budget: int = _READ_BUDGET_CHARS) -> str:
+def _room() -> tuple[int, int]:
+    """How long a trimmed reply, and one nothing is trimmed from, may be for the caller.
+
+    An engine that names its limit takes a reply up to it whole. With none named both
+    are the read budget.
+    """
+    budget = page_limit()
+    return budget, reply_limit() if limited() else budget
+
+
+def fit_ledger(
+    doc: dict[str, Any], budget: int = _READ_BUDGET_CHARS, whole: int | None = None
+) -> str:
     """Render the ledger read under *budget* chars, always as valid JSON.
 
-    Each stage runs only while the text is still over budget, and a trimmed reply
-    says what went (``truncated``, ``dropped_events_for``,
-    ``elided_acceptance_for``, ``omitted_items``):
+    A reply of up to *whole* chars (*budget* when not given) is not trimmed. Each stage
+    runs only while the text is still over budget, and a trimmed reply says what went
+    (``truncated``, ``dropped_events_for``, ``elided_acceptance_for``, ``omitted_items``):
 
     1. empty every event tail;
     2. elide each acceptance (row ``acceptance``, batch ``accept``) larger than
@@ -289,7 +301,7 @@ def fit_ledger(doc: dict[str, Any], budget: int = _READ_BUDGET_CHARS) -> str:
     and when even that does not fit, one minimal envelope that names the ids.
     """
     text = _render(doc)
-    if length(text) <= budget:
+    if length(text) <= (budget if whole is None else whole):
         return text
     rows: list[dict[str, Any]] = [r for r in doc.get("items") or [] if isinstance(r, dict)]
     batch_doc = doc.get("accept_batch")
@@ -484,8 +496,12 @@ _ANSWERS_HINT = (
 )
 
 
-def _fit_answers(document: dict[str, Any], budget: int = _READ_BUDGET_CHARS) -> str:
+def _fit_answers(
+    document: dict[str, Any], budget: int = _READ_BUDGET_CHARS, whole: int | None = None
+) -> str:
     """Render a ledger-fed evaluator reply under *budget* chars, as valid JSON.
+
+    A reply of up to *whole* chars (*budget* when not given) is not trimmed.
 
     What rides beside an answer comes from the ledger, where a stored bar can be
     tens of thousands of characters and a board can hold hundreds of items, so the
@@ -502,7 +518,7 @@ def _fit_answers(document: dict[str, Any], budget: int = _READ_BUDGET_CHARS) -> 
        they are a fraction of the budget.
     """
     text = _render(document)
-    if length(text) <= budget:
+    if length(text) <= (budget if whole is None else whole):
         return text
     answers = [*document["results"], *document.get("skipped", [])]
     document["truncated"] = True
@@ -544,6 +560,7 @@ def _accept_eval(
     args: dict[str, Any],
     board: dict[str, Any] | None = None,
     budget: int = _READ_BUDGET_CHARS,
+    whole: int | None = None,
 ) -> str:
     """Evaluate ``args["items"]``, or with none the ``done`` items of *board*.
 
@@ -552,7 +569,7 @@ def _accept_eval(
     ride back under ``skipped`` beside the evaluator's ``results``. Each answer about
     a board item also carries :func:`kiro_crew.work_verify.row_facts` for it, so a
     caller that made no read of its own still sees what the worker reported, and
-    that reply is fitted to *budget* (:func:`_fit_answers`).
+    that reply is fitted to *budget* and *whole* (:func:`_fit_answers`).
     """
     skipped: list[dict[str, Any]] = []
     if board is None:
@@ -576,7 +593,7 @@ def _accept_eval(
             facts = work_verify.row_facts(board)
             for answer in (*document["results"], *skipped):
                 answer.update(facts.get(str(answer.get("id")), {}))
-            return _fit_answers(document, budget)
+            return _fit_answers(document, budget, whole)
     # Evidence quotes gh / edition output, so it is redacted like every reply here.
     return redact(json.dumps(document, indent=2, ensure_ascii=False))
 
@@ -674,7 +691,7 @@ def _call_tool_inner(name: str, args: dict[str, Any]) -> str:
             if resp.get("error"):
                 return _refusal("could not evaluate your work ledger", resp)
             return _render(resp)
-        return _accept_eval(args, resp if from_ledger else None, page_limit())
+        return _accept_eval(args, resp if from_ledger else None, *_room())
 
     if name == "work_brief":
         # The brief route reads under the board lock the writes and the ledger read
@@ -758,7 +775,7 @@ def _call_tool_inner(name: str, args: dict[str, Any]) -> str:
         # The ledger holds worker-authored prose written from untrusted work, and a
         # patrol cycle re-reads it into context every round: redacted, and fitted
         # under the runtime's tool-result cut so a cut never tears the JSON.
-        return fit_ledger(resp, page_limit())
+        return fit_ledger(resp, *_room())
 
     if name == "work_ledger_rebuild":
         resp = _post(_REBUILD_PATH, {}, session_key=caller_key)

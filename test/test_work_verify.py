@@ -360,6 +360,19 @@ def test_a_reply_is_fitted_to_the_smaller_cut_of_the_callers_engine(ledger, monk
     assert out["truncated"] is True and out["elided_acceptance_for"] == ids
 
 
+def test_a_reply_the_callers_engine_takes_whole_keeps_its_bars(ledger, monkeypatch):
+    monkeypatch.setenv("KIROCREW_TOOL_REPLY_LIMIT", "29999")
+    board, _reads = ledger
+    bar = {"kind": "pr_checks", "pr": "TBD", "note": ""}
+    board["items"] = [_row(ITEM_A, acceptance=bar)]
+    board["accept_batch"] = {"items": []}
+    bar["note"] = "n" * (29_500 - len(_call("accept_eval", {})))
+    text = _call("accept_eval", {})
+    assert len(text) == 29_500
+    out = json.loads(text)
+    assert "truncated" not in out and out["skipped"][0]["acceptance"] == bar
+
+
 def test_a_reply_made_large_by_many_items_keeps_every_answer(ledger, tmp_path):
     """A full board of items with long reports is over the budget with no stored bar
     in it. Everything carried beside the answers is left out and the reply says so;
