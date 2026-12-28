@@ -226,15 +226,17 @@ async def api_chat_slot_close_preview(request: web.Request) -> web.Response:
     """GET /api/chat/slots/{slot}/close-preview: how many sessions a close would take.
 
     A read with no side effect, for the dashboard's close prompt:
-    ``{"workers": N, "worker_keys": [...]}``, the number and keys of the open
-    sessions ``DELETE`` on the same slot would close with it now
-    (:func:`_close_preview`, the selection that close runs), so the prompt can tell
-    whether any of them still has live work. The keys are the ones that ``DELETE``
-    names to the same caller in ``closed_workers``. Same gates as that ``DELETE``:
-    the dashboard's request authentication and the slot-ownership checkpoint before
-    the handler, the App Kit ownership check here, and the uniform 404 for a slot
-    that is not live. An app caller is answered 0 and no keys, because its close
-    never takes workers.
+    ``{"workers": N, "worker_keys": [...], "workers_busy": B}``, the
+    number and keys of the open sessions ``DELETE`` on the same slot would close
+    with it now (:func:`_close_preview`, the selection that close runs), so the
+    prompt can tell whether any of them still has live work. The keys are the ones that ``DELETE``
+    names to the same caller in ``closed_workers``. ``workers_busy`` says whether
+    any of those sessions still owns work their close stops (:func:`_workers_busy`);
+    it is left out when that cannot be read.
+    Same gates as that ``DELETE``: the dashboard's request authentication and the
+    slot-ownership checkpoint before the handler, the App Kit ownership check here,
+    and the uniform 404 for a slot that is not live. An app caller is answered 0 and
+    no keys, because its close never takes workers.
     """
     from kiro_crew.dashboard import session_managers
     from kiro_crew.dashboard.session_control_parts.caller_access import manager_chain_enabled
@@ -249,7 +251,7 @@ async def api_chat_slot_close_preview(request: web.Request) -> web.Response:
     if denied is not None:
         return denied
     if request_app:
-        return web.json_response({"workers": 0, "worker_keys": []})
+        return web.json_response({"workers": 0, "worker_keys": [], "workers_busy": False})
     await asyncio.to_thread(session_managers.load)
     chain_on = await asyncio.to_thread(manager_chain_enabled)
     await _whole_conductor_line(state, name)
@@ -259,4 +261,66 @@ async def api_chat_slot_close_preview(request: web.Request) -> web.Response:
     if current is not None and current is not slot:
         return slot_not_found()
     order = _close_preview(state, name, chain_on)
-    return web.json_response({"workers": len(order), "worker_keys": order})
+    body: dict[str, Any] = {"workers": len(order), "worker_keys": order}
+    busy = _workers_busy(state, order)
+    if busy is not None:
+        body["workers_busy"] = busy
+    return web.json_response(body)
+
+
+def _workers_busy(state: DashboardState, keys: "list[str]") -> "bool | None":
+    """Whether any live slot *keys* names still owns work its close stops, by the
+    sessions' own activity snapshot (``session_activity``): work in progress or
+    queued (``session_work_pending``), or an armed goal loop or monitor, which the
+    close retires too; a queued prompt that will start (``holds_sendable_entry``);
+    an approval the close would reject (``has_pending_approval``); or a Kiro
+    Workflows run that is working or waits on a person (``kas_run_held``). ``True`` on the
+    first such session; else ``None`` when a probe of that snapshot could not be read
+    for one of them, or one holds a background task that snapshot does not count
+    (:func:`_live_task_keys`)."""
+    from kiro_crew.dashboard.chat_utils_slots import effective_session_key
+    from kiro_crew.dashboard.session_activity import session_activity, session_work_pending
+    from kiro_crew.dashboard.slot_queue_repository import holds_sendable_entry
+    from kiro_crew.dashboard.slot_retention import has_pending_approval, kas_run_held
+    from kiro_crew.session_ledger_layout import ledger_key
+
+    untold = False
+    tasks: "frozenset[str] | None" = None
+    tasks_read = False
+    for key in keys:
+        slot = state._slots.get(key)
+        if slot is None:
+            continue
+        activity = session_activity(state, slot)
+        if (
+            session_work_pending(activity)
+            or "automation" in activity
+            or holds_sendable_entry(slot._queue)
+            or has_pending_approval(state, slot, count_deferred=True)
+            or kas_run_held(state, slot)
+        ):
+            return True
+        if "unknown" in activity:
+            untold = True
+            continue
+        # Read once per preview: the record can hold many other sessions' tasks.
+        if not tasks_read:
+            tasks, tasks_read = _live_task_keys(), True
+        if tasks is None or ledger_key(effective_session_key(slot)) in tasks:
+            untold = True
+    return None if untold else False
+
+
+def _live_task_keys() -> "frozenset[str] | None":
+    """The sessions, folded as ``ledger_key`` folds them, that the background-task
+    record holds a task of that is not ended, on any harness (``live_session_ids``).
+    ``session_activity`` counts only running KAS jobs; another harness's task may be
+    one that harness reports only as launched, never as ended, so whether it still
+    runs cannot be told. ``None`` when the record cannot be read."""
+    from kiro_crew.agent_sdk.background_tasks import STORE
+    from kiro_crew.session_ledger_layout import ledger_key
+
+    try:
+        return frozenset(ledger_key(STORE.session_key_of(sid)) for sid in STORE.live_session_ids())
+    except Exception:
+        return None

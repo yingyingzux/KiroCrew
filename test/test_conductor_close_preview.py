@@ -10,6 +10,7 @@ compares that answer with the preview read just before.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 from unittest.mock import AsyncMock, MagicMock
@@ -20,9 +21,11 @@ from aiohttp.test_utils import TestClient, TestServer
 from chat_test_helpers import _make_state
 
 from kiro_crew import crew_mode
+from kiro_crew.agent_sdk import background_tasks as bt
 from kiro_crew.dashboard import chat_handlers as handlers
 from kiro_crew.dashboard import session_control as sc
 from kiro_crew.dashboard import session_managers, token_auth
+from kiro_crew.dashboard.chat_utils_slots import effective_session_key
 from kiro_crew.dashboard.routes import register_all
 from kiro_crew.dashboard.session_control_parts import caller_access, crew_filing
 
@@ -92,7 +95,11 @@ async def _preview_then_close(state, name: str = "cond") -> tuple[set[str], set[
     """The keys the preview answers, then the keys DELETE closes with *name*."""
     _floor = handlers._close_preview(state, name, caller_access.manager_chain_enabled())
     status, body = await _preview(state, name)
-    assert status == 200 and body == {"workers": len(_floor), "worker_keys": _floor}
+    assert status == 200 and body == {
+        "workers": len(_floor),
+        "worker_keys": _floor,
+        "workers_busy": False,
+    }
     resp = await handlers.api_chat_slot_delete(_Req(state, name))
     closed = json.loads(resp.text).get("closed_workers", [])
     return set(body["worker_keys"]), set(closed)
@@ -152,8 +159,14 @@ async def test_with_the_chain_on_a_hand_back_keeps_the_handed_session_out_of_bot
 @pytest.mark.asyncio
 async def test_a_plain_chat_and_a_worker_preview_zero(tmp_path, _floor_monkeypatch):
     state, _ = _crew(tmp_path, _floor_monkeypatch)
-    assert await _preview(state, "other") == (200, {"workers": 0, "worker_keys": []})
-    assert await _preview(state, "w1") == (200, {"workers": 0, "worker_keys": []})
+    assert await _preview(state, "other") == (
+        200,
+        {"workers": 0, "worker_keys": [], "workers_busy": False},
+    )
+    assert await _preview(state, "w1") == (
+        200,
+        {"workers": 0, "worker_keys": [], "workers_busy": False},
+    )
 
 
 @pytest.mark.asyncio
@@ -170,6 +183,130 @@ async def test_the_preview_closes_nothing_and_writes_no_manager_record(
 
     assert set(state._slots) == set(slots)
     assert session_managers.load() == before
+
+
+def _run_job(slot, job: str) -> None:
+    """A running KAS background job bound to *slot*'s session."""
+    sid = f"sid-{slot.key}"
+    bt.STORE.upsert(sid, bt.BACKEND_KAS, job, status=bt.STATUS_RUNNING)
+    bt.STORE.bind(sid, effective_session_key(slot), None)
+
+
+@pytest.mark.asyncio
+async def test_a_worker_running_a_background_job_makes_the_workers_busy(
+    tmp_path, _floor_monkeypatch
+):
+    state, slots = _crew(tmp_path, _floor_monkeypatch)
+    # A job of a session the close does not take is not the close's to report.
+    _run_job(slots["other"], "j2")
+    assert (await _preview(state, "cond"))[1]["workers_busy"] is False
+
+    _run_job(slots["w1-sub"], "j1")
+    assert (await _preview(state, "cond"))[1]["workers_busy"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_compacting_worker_makes_the_workers_busy(tmp_path, _floor_monkeypatch):
+    state, slots = _crew(tmp_path, _floor_monkeypatch)
+    slots["w2"]._compacting = True
+    assert (await _preview(state, "cond"))[1]["workers_busy"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_worker_with_a_queued_prompt_makes_the_workers_busy(tmp_path, _floor_monkeypatch):
+    from kiro_crew.dashboard.slot_queue_repository import RESTORED_QUEUE_KEY
+
+    state, slots = _crew(tmp_path, _floor_monkeypatch)
+    # A restored card waits for a person: nothing starts on its own.
+    slots["w1"]._queue.append({"text": "next", RESTORED_QUEUE_KEY: True})
+    assert (await _preview(state, "cond"))[1]["workers_busy"] is False
+
+    slots["w1"]._queue.append({"text": "after"})
+    assert (await _preview(state, "cond"))[1]["workers_busy"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_worker_waiting_on_an_approval_makes_the_workers_busy(tmp_path, _floor_monkeypatch):
+    # No running turn shows it, and the close rejects the approval.
+    state, slots = _crew(tmp_path, _floor_monkeypatch)
+    waiting = asyncio.get_running_loop().create_future()
+    slots["w2"]._approval_futures = {"r1": waiting}
+    assert (await _preview(state, "cond"))[1]["workers_busy"] is True
+    waiting.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_worker_with_another_harnesss_background_task_leaves_the_answer_out(
+    tmp_path, _floor_monkeypatch
+):
+    # The activity snapshot counts running KAS jobs only; a Claude task reported
+    # only as launched may have ended, which cannot be told.
+    state, slots = _crew(tmp_path, _floor_monkeypatch)
+    bt.STORE.upsert("sid-claude", bt.BACKEND_CLAUDE, "t1", status=bt.STATUS_LAUNCHED)
+    bt.STORE.bind("sid-claude", effective_session_key(slots["other"]), None)
+    assert (await _preview(state, "cond"))[1]["workers_busy"] is False
+
+    bt.STORE.upsert("sid-claude-w1", bt.BACKEND_CLAUDE, "t2", status=bt.STATUS_LAUNCHED)
+    bt.STORE.bind("sid-claude-w1", effective_session_key(slots["w1"]), None)
+    assert "workers_busy" not in (await _preview(state, "cond"))[1]
+
+    # One it reports running holds the chat as a running KAS job does.
+    bt.STORE.upsert("sid-claude-w1", bt.BACKEND_CLAUDE, "t2", status=bt.STATUS_RUNNING)
+    assert (await _preview(state, "cond"))[1]["workers_busy"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_worker_holding_a_kiro_workflows_run_makes_the_workers_busy(
+    tmp_path, _floor_monkeypatch
+):
+    # The run lives in the worker's agent process, which the close stops.
+    from kiro_crew.dashboard import kas_workflow_triggers
+
+    state, slots = _crew(tmp_path, _floor_monkeypatch)
+    held = effective_session_key(slots["w1-sub"])
+    _floor_monkeypatch.setattr(kas_workflow_triggers, "idle_held_sessions", lambda _s: {held})
+    assert (await _preview(state, "cond"))[1]["workers_busy"] is True
+
+
+@pytest.mark.asyncio
+async def test_known_work_is_answered_even_when_another_workers_cannot_be_told(
+    tmp_path, _floor_monkeypatch
+):
+    state, slots = _crew(tmp_path, _floor_monkeypatch)
+    bt.STORE.upsert("sid-claude-w1", bt.BACKEND_CLAUDE, "t1", status=bt.STATUS_LAUNCHED)
+    bt.STORE.bind("sid-claude-w1", effective_session_key(slots["w1"]), None)
+    slots["w2"]._compacting = True
+    assert (await _preview(state, "cond"))[1]["workers_busy"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_task_record_is_read_once_per_preview(tmp_path, _floor_monkeypatch):
+    state, _ = _crew(tmp_path, _floor_monkeypatch)
+    reads = []
+    real = bt.STORE.live_session_ids
+
+    def counted() -> frozenset[str]:
+        reads.append(1)
+        return real()
+
+    _floor_monkeypatch.setattr(bt.STORE, "live_session_ids", counted)
+    status, body = await _preview(state, "cond")
+    assert (status, body["workers"], body["workers_busy"], len(reads)) == (200, 3, False, 1)
+
+
+@pytest.mark.asyncio
+async def test_work_that_cannot_be_read_leaves_the_answer_out(tmp_path, _floor_monkeypatch):
+    # Left out, never False: the prompt then keeps the stop-work wording.
+    state, _ = _crew(tmp_path, _floor_monkeypatch)
+    assert (await _preview(state, "cond"))[1]["workers_busy"] is False
+
+    def unreadable(_key: str) -> int:
+        raise RuntimeError("job record unavailable")
+
+    _floor_monkeypatch.setattr(bt.STORE, "running_for_key", unreadable)
+    status, body = await _preview(state, "cond")
+    assert status == 200 and body["workers"] == 3
+    assert "workers_busy" not in body
 
 
 @pytest.mark.asyncio
@@ -197,7 +334,10 @@ async def test_a_slot_closed_during_the_reads_previews_zero(tmp_path, _floor_mon
         return False
 
     _floor_monkeypatch.setattr(sc, "manager_chain_enabled", close_then_read)
-    assert await _preview(state, "cond") == (200, {"workers": 0, "worker_keys": []})
+    assert await _preview(state, "cond") == (
+        200,
+        {"workers": 0, "worker_keys": [], "workers_busy": False},
+    )
 
 
 @pytest.mark.asyncio
@@ -217,7 +357,10 @@ async def test_an_app_is_refused_a_slot_it_does_not_own_and_answered_zero_on_its
     assert await _preview(state, "cond", app="some-app") == (404, _NOT_FOUND)
     # Its own slot: an app's close never takes workers, so its preview counts none.
     slots["cond"]._app = "some-app"
-    assert await _preview(state, "cond", app="some-app") == (200, {"workers": 0, "worker_keys": []})
+    assert await _preview(state, "cond", app="some-app") == (
+        200,
+        {"workers": 0, "worker_keys": [], "workers_busy": False},
+    )
 
 
 @contextlib.asynccontextmanager
