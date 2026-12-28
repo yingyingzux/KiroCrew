@@ -316,3 +316,47 @@ def test_the_right_lives_where_events_db_does_hidden_from_every_sandbox_and_file
     for leaf in (STORE_DIR_LEAF, "events"):
         assert leaf in _CREW_HIDDEN_LEAVES
         assert leaf in _CREW_SECRET_LEAVES
+
+
+@pytest.mark.asyncio
+async def test_one_owed_window_is_charged_once_across_a_retry_and_a_restart(
+    tmp_path: Path,
+) -> None:
+    service, store = _service(tmp_path)
+    await service.subscribe(SESSION, SERVER, URI, instruction="a", bind_for=_signer("g"))
+    sub_id = service.subscription(SESSION, SERVER, URI).id  # type: ignore[union-attr]
+    first = await service.charge_wake(SESSION, SERVER, URI, sub_id, day=DAY, limit=2, window="w1")
+    again = await service.charge_wake(SESSION, SERVER, URI, sub_id, day=DAY, limit=2, window="w1")
+    assert first is not None and again is not None and (first[0], again[0]) == (1, 1)
+    # The window is in the same record as the count, so a restart reads it back.
+    stored = _stored(store)
+    assert stored is not None and (stored.wakes, stored.charged_window) == (1, "w1")
+    # A re-subscribe keeps it; the next window is charged.
+    await service.subscribe(SESSION, SERVER, URI, instruction="b", bind_for=_signer("g"))
+    assert _stored(store).charged_window == "w1"  # type: ignore[union-attr]
+    nxt = await service.charge_wake(SESSION, SERVER, URI, sub_id, day=DAY, limit=2, window="w2")
+    assert nxt is not None and nxt[0] == 2
+    # No window (the direct path, the switch off): every charge counts, as on main.
+    assert await service.charge_wake(SESSION, SERVER, URI, sub_id, day=DAY, limit=2) == (
+        0,
+        service.subscription(SESSION, SERVER, URI),
+    )
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_a_window_retried_after_midnight_is_charged_to_the_new_day(tmp_path: Path) -> None:
+    service, _store = _service(tmp_path)
+    await service.subscribe(SESSION, SERVER, URI, instruction="a", bind_for=_signer("g"))
+    sub_id = service.subscription(SESSION, SERVER, URI).id  # type: ignore[union-attr]
+    first = await service.charge_wake(SESSION, SERVER, URI, sub_id, day=DAY, limit=1, window="w1")
+    later = "2026-12-28"
+    retry = await service.charge_wake(SESSION, SERVER, URI, sub_id, day=later, limit=1, window="w1")
+    assert first is not None and retry is not None and (first[0], retry[0]) == (1, 1)
+    assert retry[1].wake_day == later  # counted against the new day's limit
+    nxt = await service.charge_wake(SESSION, SERVER, URI, sub_id, day=later, limit=1, window="w2")
+    assert nxt is not None and nxt[0] == 0  # the new day's one wake is spent
+    # A direct charge (no window) leaves the Event window's charge where it is.
+    meta = service.subscription(SESSION, SERVER, URI)
+    assert meta is not None and meta.charged_window == "w1"
+    await service.close()

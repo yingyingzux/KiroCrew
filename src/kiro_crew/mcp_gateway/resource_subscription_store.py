@@ -88,6 +88,25 @@ class SubscriptionMeta:
     #: in the same write as the instruction and the right; ``""`` until known. Stored only
     #: when set, as :attr:`grant` is.
     to: str = ""
+    #: The owed window the last charge counted (the Event row's ``"<created>:<seq>"``), so
+    #: a retry or a restart of that window is not charged again. Stored only when set.
+    charged_window: str = ""
+
+    def charge(self, day: str, limit: int, window: str = "") -> bool:
+        """Count one wake on UTC *day* under *limit*. False when the limit is reached, or
+        when *window* is the one charged last on *day*: a retry of it is granted, not
+        counted. A retry on a later day is charged to that day. A charge with no window
+        (the direct path) counts and leaves the window kept."""
+        if window and self.charged_window == window and self.wake_day == day:
+            return False
+        used = self.wakes if self.wake_day == day else 0
+        if used >= limit:
+            return False
+        if self.wake_day != day:
+            self.wake_day, self.wakes = day, 0
+        self.wakes += 1
+        self.charged_window = window or self.charged_window
+        return True
 
     def to_json(self) -> dict[str, Any]:
         raw: dict[str, Any] = {
@@ -97,7 +116,7 @@ class SubscriptionMeta:
             "wakes": self.wakes,
             "budget_reported_day": self.budget_reported_day,
         }
-        for name in ("grant", "to"):
+        for name in ("grant", "to", "charged_window"):
             if getattr(self, name):
                 raw[name] = getattr(self, name)
         return raw
@@ -113,6 +132,7 @@ class SubscriptionMeta:
         if not isinstance(wakes, int) or isinstance(wakes, bool) or wakes < 0:
             return None
         grant, to = raw.get("grant", ""), raw.get("to", "")
+        window = raw.get("charged_window", "")
         return cls(
             id=raw["id"],
             instruction=raw.get("instruction", ""),
@@ -121,6 +141,7 @@ class SubscriptionMeta:
             budget_reported_day=raw.get("budget_reported_day", ""),
             grant=grant if isinstance(grant, str) else "",
             to=to if isinstance(to, str) else "",
+            charged_window=window if isinstance(window, str) else "",
         )
 
 
